@@ -1,0 +1,2 @@
+[console_scripts]
+science-briefing = science_briefing_podcast.cli:main

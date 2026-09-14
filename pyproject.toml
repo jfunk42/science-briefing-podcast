@@ -1,0 +1,11 @@
+[project]
+name = "science-briefing-podcast"
+version = "0.1.0"
+description = "Generate science-news podcast episodes with Gemini."
+requires-python = ">=3.10"
+
+[project.scripts]
+science-briefing = "science_briefing_podcast.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
