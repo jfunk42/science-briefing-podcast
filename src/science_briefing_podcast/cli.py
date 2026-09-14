@@ -10,6 +10,7 @@ import os
 import sqlite3
 import sys
 import urllib.parse
+import urllib.error
 import urllib.request
 import wave
 import xml.etree.ElementTree as ET
@@ -22,14 +23,24 @@ FEEDS = (
 WORDS_FOR_TWENTY_MINUTES = 2_600
 
 
-def fetch(url: str, *, headers: dict[str, str] | None = None, data: bytes | None = None) -> bytes:
+def fetch(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: int = 30,
+) -> bytes:
     request = urllib.request.Request(
         url,
         data=data,
         headers={"User-Agent": "science-briefing-podcast/0.1", **(headers or {})},
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return response.read()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.HTTPError as error:
+        detail = error.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {error.code} from {url}: {detail}") from error
 
 
 def recent_candidates(history: sqlite3.Connection) -> list[dict[str, str]]:
@@ -48,15 +59,38 @@ def recent_candidates(history: sqlite3.Connection) -> list[dict[str, str]]:
     return candidates
 
 
-def gemini_interaction(api_key: str, model: str, payload: dict) -> dict:
+def gemini_interaction(api_key: str, model: str, payload: dict, timeout: int = 180) -> dict:
     request_url = "https://generativelanguage.googleapis.com/v1beta/interactions"
     body = json.dumps({"model": model, **payload}).encode()
     response = fetch(
         request_url,
         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
         data=body,
+        timeout=timeout,
     )
     return json.loads(response)
+
+
+def interaction_text(response: dict) -> str:
+    return "\n".join(
+        item["text"]
+        for step in response.get("steps", [])
+        for item in step.get("content", [])
+        if "text" in item
+    ).strip()
+
+
+def interaction_audio(response: dict) -> str:
+    if response.get("output_audio", {}).get("data"):
+        return response["output_audio"]["data"]
+    for step in response.get("steps", []):
+        for item in step.get("content", []):
+            audio = item.get("inline_data") or item.get("inlineData")
+            if audio and audio.get("data"):
+                return audio["data"]
+            if item.get("data"):
+                return item["data"]
+    raise ValueError("Gemini response did not contain audio.")
 
 
 def write_script(api_key: str, candidates: list[dict[str, str]]) -> tuple[dict[str, str], str]:
@@ -68,7 +102,7 @@ Do not choose a topic that is not present. Return a podcast transcript of about
 explain uncertainty, and do not invent findings or citations.
 
 {shortlist}"""
-    output = gemini_interaction(api_key, "gemini-3.8-flash", {"input": prompt})["output_text"]
+    output = interaction_text(gemini_interaction(api_key, "gemini-3.5-flash", {"input": prompt}))
     lines = output.splitlines()
     title = next((line.removeprefix("TITLE:").strip() for line in lines if line.startswith("TITLE:")), "")
     source = next((line.removeprefix("SOURCE:").strip() for line in lines if line.startswith("SOURCE:")), "")
@@ -78,22 +112,36 @@ explain uncertainty, and do not invent findings or citations.
     return {"title": title, "url": source}, transcript
 
 
+def transcript_chunks(transcript: str, maximum_characters: int = 3_000) -> list[str]:
+    chunks, current = [], ""
+    for paragraph in transcript.splitlines():
+        if len(current) + len(paragraph) + 1 > maximum_characters and current:
+            chunks.append(current.strip())
+            current = ""
+        current = f"{current}\n{paragraph}".strip()
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def write_wav(api_key: str, transcript: str, destination: Path) -> None:
-    response = gemini_interaction(
-        api_key,
-        "gemini-3.1-flash-tts-preview",
-        {
-            "input": f"Read this as an engaging, clear science podcast host:\n\n{transcript}",
-            "response_format": {"type": "audio"},
-            "generation_config": {"speech_config": [{"voice": "Kore"}]},
-        },
-    )
-    pcm = base64.b64decode(response["output_audio"]["data"])
     with wave.open(str(destination), "wb") as output:
         output.setnchannels(1)
         output.setsampwidth(2)
         output.setframerate(24000)
-        output.writeframes(pcm)
+        for index, chunk in enumerate(transcript_chunks(transcript), start=1):
+            print(f"Synthesizing audio segment {index}...")
+            response = gemini_interaction(
+                api_key,
+                "gemini-3.1-flash-tts-preview",
+                {
+                    "input": f"Read this as an engaging, clear science podcast host:\n\n{chunk}",
+                    "response_format": {"type": "audio"},
+                    "generation_config": {"speech_config": [{"voice": "Kore"}]},
+                },
+                timeout=300,
+            )
+            output.writeframes(base64.b64decode(interaction_audio(response)))
 
 
 def main() -> None:
