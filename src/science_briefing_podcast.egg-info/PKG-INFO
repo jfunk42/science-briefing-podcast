@@ -1,5 +1,0 @@
-Metadata-Version: 2.4
-Name: science-briefing-podcast
-Version: 0.1.0
-Summary: Generate science-news podcast episodes with Gemini.
-Requires-Python: >=3.10
