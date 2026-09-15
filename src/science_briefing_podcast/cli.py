@@ -50,7 +50,8 @@ def fetch(
 
 
 def recent_candidates(history: sqlite3.Connection) -> list[dict[str, str]]:
-    seen = {row[0] for row in history.execute("SELECT url FROM topics")}
+    seen_urls = {row[0] for row in history.execute("SELECT url FROM topics")}
+    seen_titles = {row[0].casefold() for row in history.execute("SELECT title FROM topics")}
     candidates = []
     for source, url in FEEDS:
         root = ET.fromstring(fetch(url))
@@ -58,7 +59,7 @@ def recent_candidates(history: sqlite3.Connection) -> list[dict[str, str]]:
             title = (item.findtext("title") or "").strip()
             link = (item.findtext("link") or "").strip()
             description = (item.findtext("description") or "").strip()
-            if title and link and link not in seen:
+            if title and link and link not in seen_urls and title.casefold() not in seen_titles:
                 candidates.append(
                     {"source": source, "title": title, "url": link, "description": description}
                 )
