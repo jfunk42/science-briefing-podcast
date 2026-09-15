@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import urllib.parse
 import urllib.error
@@ -21,6 +22,11 @@ FEEDS = (
     ("ScienceDaily", "https://www.sciencedaily.com/rss/top/science.xml"),
 )
 WORDS_FOR_TWENTY_MINUTES = 2_600
+INTRODUCTION = """Feel free to skip this 30-second intro. This podcast is an AI-generated
+summary of recent science discoveries, created to help you explore ideas worth your attention.
+It is not a substitute for the original reporting or scientific papers. If a topic interests you,
+please read the articles linked in the show notes, compare sources, and follow the work of the
+scientists themselves. That is the best way to get truly informed. Now, let's begin."""
 
 
 def fetch(
@@ -144,11 +150,55 @@ def write_wav(api_key: str, transcript: str, destination: Path) -> None:
             output.writeframes(base64.b64decode(interaction_audio(response)))
 
 
+def write_show_notes(topic: dict[str, str], destination: Path) -> None:
+    source = f"- [{topic['url']}]({topic['url']})" if topic["url"] else (
+        "The original source URL was not retained for this first test episode."
+    )
+    destination.write_text(
+        f"""# {topic["title"]}
+
+## Source
+
+{source}
+
+## About this episode
+
+This episode is an AI-generated summary of a recent science discovery. Read the linked source
+articles and related scientific work to become fully informed.
+"""
+    )
+
+
+def append_topic_log(topic: dict[str, str], created_at: str, destination: Path) -> None:
+    if not destination.exists():
+        destination.write_text("# Used podcast topics\n\n")
+    with destination.open("a") as topic_log:
+        source = f" ([source]({topic['url']}))" if topic["url"] else ""
+        topic_log.write(f"- {created_at}: {topic['title']}{source}\n")
+
+
+def mix_episode(music: Path, introduction: Path, narration: Path, destination: Path) -> None:
+    command = [
+        "ffmpeg", "-y", "-stream_loop", "-1", "-i", str(music), "-i", str(introduction),
+        "-i", str(narration), "-filter_complex",
+        "[0:a]aformat=sample_rates=24000:channel_layouts=mono,asplit=2[intro_source][outro_source];"
+        "[intro_source]atrim=duration=30,volume=0.18,afade=t=out:st=27:d=3[intro_music];"
+        "[1:a]aformat=sample_rates=24000:channel_layouts=mono,atrim=duration=30,apad=whole_dur=30[intro_voice];"
+        "[intro_music][intro_voice]amix=inputs=2:duration=first[intro];"
+        "[outro_source]atrim=duration=15,volume=0.18,afade=t=out:st=12:d=3[outro];"
+        "[2:a]aformat=sample_rates=24000:channel_layouts=mono[narration];"
+        "[intro][narration][outro]concat=n=3:v=0:a=1[a]",
+        "-map", "[a]", str(destination),
+    ]
+    subprocess.run(command, check=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="List eligible discoveries without Gemini.")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
+    parser.add_argument("--music", type=Path, default=Path.home() / "Downloads/Street_Corner_Science.mp3")
     args = parser.parse_args()
     args.data_dir.mkdir(parents=True, exist_ok=True)
     history = sqlite3.connect(args.data_dir / "history.sqlite3")
@@ -166,9 +216,15 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     stamp = dt.date.today().isoformat()
     (args.output_dir / f"{stamp}.txt").write_text(transcript)
-    write_wav(api_key, transcript, args.output_dir / f"{stamp}.wav")
+    narration = args.output_dir / f"{stamp}-narration.wav"
+    introduction = args.output_dir / f"{stamp}-intro.wav"
+    write_wav(api_key, INTRODUCTION, introduction)
+    write_wav(api_key, transcript, narration)
+    mix_episode(args.music, introduction, narration, args.output_dir / f"{stamp}.wav")
+    write_show_notes(topic, args.output_dir / f"{stamp}-show-notes.md")
     history.execute("INSERT INTO topics VALUES (?, ?, ?)", (topic["url"], topic["title"], stamp))
     history.commit()
+    append_topic_log(topic, stamp, args.data_dir / "topics.md")
     print(f"Created {args.output_dir / f'{stamp}.wav'} for {topic['title']}")
 
 
