@@ -7,13 +7,16 @@ import base64
 import datetime as dt
 import json
 import os
+import re
 import sqlite3
+import smtplib
 import subprocess
 import sys
 import urllib.parse
 import urllib.error
 import urllib.request
 import wave
+from email.message import EmailMessage
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -22,11 +25,13 @@ FEEDS = (
     ("ScienceDaily", "https://www.sciencedaily.com/rss/top/science.xml"),
 )
 WORDS_FOR_TWENTY_MINUTES = 2_600
-INTRODUCTION = """Feel free to skip this 30-second intro. This podcast is an AI-generated
-summary of recent science discoveries, created to help you explore ideas worth your attention.
-It is not a substitute for the original reporting or scientific papers. If a topic interests you,
-please read the articles linked in the show notes, compare sources, and follow the work of the
-scientists themselves. That is the best way to get truly informed. Now, let's begin."""
+PODCAST_NAME = "jFunk42 Science Brief"
+INTRODUCTION = """Welcome to jFunk42 Science Brief. Feel free to skip this 30-second intro.
+This podcast is an AI-generated summary of recent science discoveries, created to help you
+explore ideas worth your attention. It is not a substitute for the original reporting or
+scientific papers. If a topic interests you, please read the articles linked in the show notes,
+compare sources, and follow the work of the scientists themselves. That is the best way to get
+truly informed. Now, let's begin."""
 
 
 def fetch(
@@ -102,11 +107,14 @@ def interaction_audio(response: dict) -> str:
 
 def write_script(api_key: str, candidates: list[dict[str, str]]) -> tuple[dict[str, str], str]:
     shortlist = json.dumps(candidates[:20], indent=2)
-    prompt = f"""Choose one compelling, recent science discovery from this RSS shortlist.
-Do not choose a topic that is not present. Return a podcast transcript of about
+    prompt = f"""You are writing a single-narrator episode of {PODCAST_NAME}, a clear and
+engaging science-news podcast. Choose one compelling, recent science discovery from this RSS
+shortlist. Do not choose a topic that is not present. Return a podcast transcript of about
 {WORDS_FOR_TWENTY_MINUTES} words, with a concise title on the first line prefixed
-`TITLE:` and a source URL on the second line prefixed `SOURCE:`. Be accurate,
-explain uncertainty, and do not invent findings or citations.
+`TITLE:` and a source URL on the second line prefixed `SOURCE:`. The transcript must contain
+only spoken narration: do not include music cues, stage directions, sound-effect instructions,
+host labels, or bracketed production notes. Be accurate, explain uncertainty, and do not invent
+findings or citations.
 
 {shortlist}"""
     output = interaction_text(gemini_interaction(api_key, "gemini-3.5-flash", {"input": prompt}))
@@ -115,23 +123,54 @@ explain uncertainty, and do not invent findings or citations.
     source = next((line.removeprefix("SOURCE:").strip() for line in lines if line.startswith("SOURCE:")), "")
     if not title or not source:
         raise ValueError("Gemini response must begin with TITLE: and SOURCE: lines.")
-    transcript = "\n".join(line for line in lines if not line.startswith(("TITLE:", "SOURCE:"))).strip()
+    transcript = remove_production_cues(
+        "\n".join(line for line in lines if not line.startswith(("TITLE:", "SOURCE:")))
+    )
     return {"title": title, "url": source}, transcript
 
 
+def remove_production_cues(transcript: str) -> str:
+    return "\n".join(
+        line for line in transcript.splitlines()
+        if not re.fullmatch(r"\s*(?:\*\*)?\[[^\]]+\](?:\*\*)?\s*", line)
+    ).strip()
+
+
+def tts_input(transcript: str, music: Path) -> str:
+    if not music.is_file():
+        raise FileNotFoundError(f"Buffer music file does not exist: {music}")
+
+    return f"""Read this as the warm, engaging, and clear single host of {PODCAST_NAME}.
+This episode uses the production buffer-music track {music.name} under the opening and as the
+final outro. Do not describe it, read it aloud, or add music cues to the narration.
+
+{transcript}"""
+
+
 def transcript_chunks(transcript: str, maximum_characters: int = 3_000) -> list[str]:
-    chunks, current = [], ""
-    for paragraph in transcript.splitlines():
-        if len(current) + len(paragraph) + 1 > maximum_characters and current:
-            chunks.append(current.strip())
-            current = ""
-        current = f"{current}\n{paragraph}".strip()
-    if current:
-        chunks.append(current)
+    if maximum_characters < 1:
+        raise ValueError("maximum_characters must be positive.")
+
+    chunks: list[str] = []
+    remaining = transcript.strip()
+    while remaining:
+        if len(remaining) <= maximum_characters:
+            chunks.append(remaining)
+            break
+
+        split_at = max(
+            remaining.rfind("\n", 0, maximum_characters + 1),
+            remaining.rfind(" ", 0, maximum_characters + 1),
+        )
+        if split_at <= 0:
+            split_at = maximum_characters
+
+        chunks.append(remaining[:split_at].strip())
+        remaining = remaining[split_at:].lstrip()
     return chunks
 
 
-def write_wav(api_key: str, transcript: str, destination: Path) -> None:
+def write_wav(api_key: str, transcript: str, destination: Path, music: Path) -> None:
     with wave.open(str(destination), "wb") as output:
         output.setnchannels(1)
         output.setsampwidth(2)
@@ -142,7 +181,7 @@ def write_wav(api_key: str, transcript: str, destination: Path) -> None:
                 api_key,
                 "gemini-3.1-flash-tts-preview",
                 {
-                    "input": f"Read this as an engaging, clear science podcast host:\n\n{chunk}",
+                    "input": tts_input(chunk, music),
                     "response_format": {"type": "audio"},
                     "generation_config": {"speech_config": [{"voice": "Kore"}]},
                 },
@@ -194,13 +233,75 @@ def mix_episode(music: Path, introduction: Path, narration: Path, destination: P
     subprocess.run(command, check=True)
 
 
+def send_episode_email(recipient: str, transcript: Path, show_notes: Path, audio: Path) -> None:
+    host = os.environ.get("SMTP_HOST")
+    username = os.environ.get("SMTP_USERNAME")
+    password = os.environ.get("SMTP_PASSWORD")
+    sender = os.environ.get("EMAIL_FROM", username)
+    if not host or not username or not password or not sender:
+        raise SystemExit(
+            "Set SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, and optionally EMAIL_FROM to send email."
+        )
+
+    attachments = (show_notes, transcript, audio)
+    missing = [str(path) for path in attachments if not path.is_file()]
+    if missing:
+        raise SystemExit(f"Cannot email missing episode files: {', '.join(missing)}")
+
+    message = EmailMessage()
+    message["Subject"] = f"{PODCAST_NAME}: {show_notes.stem.removesuffix('-show-notes')}"
+    message["From"] = sender
+    message["To"] = recipient
+    message.set_content(
+        "Attached are the episode summary notes, transcript, and audio file for the latest "
+        f"{PODCAST_NAME} episode."
+    )
+    for attachment in attachments:
+        if attachment.suffix == ".mp3":
+            maintype, subtype = "audio", "mpeg"
+        elif attachment.suffix == ".wav":
+            maintype, subtype = "audio", "wav"
+        else:
+            maintype, subtype = "text", "plain"
+        message.add_attachment(
+            attachment.read_bytes(),
+            maintype=maintype,
+            subtype=subtype,
+            filename=attachment.name,
+        )
+
+    port = int(os.environ.get("SMTP_PORT", "587"))
+    with smtplib.SMTP(host, port, timeout=30) as smtp:
+        smtp.starttls()
+        smtp.login(username, password)
+        smtp.send_message(message)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="List eligible discoveries without Gemini.")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument("--music", type=Path, default=Path.home() / "Downloads/Street_Corner_Science.mp3")
+    parser.add_argument("--email-to", help="Email the episode summary, transcript, and MP3 to this address.")
+    parser.add_argument(
+        "--send-existing",
+        metavar="DATE",
+        help="Email an existing YYYY-MM-DD episode instead of generating a new one.",
+    )
     args = parser.parse_args()
+    if args.send_existing:
+        if not args.email_to:
+            raise SystemExit("--send-existing requires --email-to.")
+        stamp = args.send_existing
+        send_episode_email(
+            args.email_to,
+            args.output_dir / f"{stamp}.txt",
+            args.output_dir / f"{stamp}-show-notes.md",
+            args.output_dir / f"{stamp}.mp3",
+        )
+        print(f"Emailed {stamp} episode to {args.email_to}")
+        return
     args.data_dir.mkdir(parents=True, exist_ok=True)
     history = sqlite3.connect(args.data_dir / "history.sqlite3")
     history.execute("CREATE TABLE IF NOT EXISTS topics (url TEXT PRIMARY KEY, title TEXT, created_at TEXT)")
@@ -219,13 +320,25 @@ def main() -> None:
     (args.output_dir / f"{stamp}.txt").write_text(transcript)
     narration = args.output_dir / f"{stamp}-narration.wav"
     introduction = args.output_dir / f"{stamp}-intro.wav"
-    write_wav(api_key, INTRODUCTION, introduction)
-    write_wav(api_key, transcript, narration)
+    write_wav(api_key, INTRODUCTION, introduction, args.music)
+    write_wav(api_key, transcript, narration, args.music)
     mix_episode(args.music, introduction, narration, args.output_dir / f"{stamp}.wav")
     write_show_notes(topic, args.output_dir / f"{stamp}-show-notes.md")
     history.execute("INSERT INTO topics VALUES (?, ?, ?)", (topic["url"], topic["title"], stamp))
     history.commit()
     append_topic_log(topic, stamp, args.data_dir / "topics.md")
+    if args.email_to:
+        mp3 = args.output_dir / f"{stamp}.mp3"
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(args.output_dir / f"{stamp}.wav"), "-codec:a", "libmp3lame", "-q:a", "2", str(mp3)],
+            check=True,
+        )
+        send_episode_email(
+            args.email_to,
+            args.output_dir / f"{stamp}.txt",
+            args.output_dir / f"{stamp}-show-notes.md",
+            mp3,
+        )
     print(f"Created {args.output_dir / f'{stamp}.wav'} for {topic['title']}")
 
 
