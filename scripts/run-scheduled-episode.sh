@@ -9,6 +9,8 @@ r2_config="${config_dir}/r2.conf"
 gemini_key_file="${config_dir}/gemini_api_key"
 music_file="${config_dir}/Street_Corner_Science.mp3"
 outro_music_file="${music_file}"
+search_console_credentials="${GOOGLE_SEARCH_CONSOLE_CREDENTIALS:-${HOME}/.config/jfunk42/google-search-console-service-account.json}"
+search_console_property="${GOOGLE_SEARCH_CONSOLE_PROPERTY:-sc-domain:jfunk42.com}"
 log_file="$(mktemp)"
 
 send_failure_email() {
@@ -81,6 +83,12 @@ fi
 if [[ ! -f "${podcast_site_dir}/podcast-quizzes/data/quizzes.json" ]]; then
     fail "Missing podcast quiz catalog: ${podcast_site_dir}/podcast-quizzes/data/quizzes.json"
 fi
+if [[ ! -r "${search_console_credentials}" ]]; then
+    fail "Missing Google Search Console credentials: ${search_console_credentials}"
+fi
+if ! PYTHONPATH="${project_dir}/src" python3 -c 'from google.auth.transport.requests import AuthorizedSession; from google.oauth2.service_account import Credentials'; then
+    fail "Missing Google Search Console Python dependency; install the project's google-auth dependency."
+fi
 
 set -a
 # shellcheck disable=SC1090
@@ -97,4 +105,6 @@ PYTHONPATH=src python3 -m science_briefing_podcast.cli \
     --outro-music "${outro_music_file}" \
     --email-to "${EMAIL_TO}" \
     --cover-art \
-    --site-repository "${podcast_site_dir}" 2>&1 | tee "${log_file}"
+    --site-repository "${podcast_site_dir}" \
+    --search-console-credentials "${search_console_credentials}" \
+    --search-console-property "${search_console_property}" 2>&1 | tee "${log_file}"

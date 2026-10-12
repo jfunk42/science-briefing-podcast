@@ -72,6 +72,8 @@ HTML show notes (`YYYY-MM-DD-HH-show-notes.html`). After both media files upload
 updates the sibling `jfunk42.com` site with the quiz catalog (including its `transcriptUrl`), an
 escaped full-transcript page and archive entry, an RSS transcript link, and the sitemap. Those site
 paths are committed and pushed together in one atomic site commit before the success email.
+After the push, it submits `https://jfunk42.com/sitemap.xml` to the configured Google Search
+Console property. Publishing refuses to run when the required Search Console credential is missing.
 Publishing refuses to run when the site repository has uncommitted changes. Publishing uses
 `~/.config/github/git-credential-helper.sh`; the helper reads the token from
 `~/.config/github/token`, neither of which is stored in this repository. If any generation or
@@ -104,6 +106,12 @@ account (for example, `chmod 600 ~/.config/science-briefing-podcast/r2.conf`). I
 maps a subdirectory of a shared bucket, set `R2_BUCKET` to that bucket and add
 `R2_OBJECT_PREFIX`, such as `R2_BUCKET="jfunk-podcast"` and
 `R2_OBJECT_PREFIX="jfunk42-science-brief"`.
+
+Store the Google Search Console service-account JSON outside the repository at
+`~/.config/jfunk42/google-search-console-service-account.json` with mode `600`. The service account
+must have access to the `sc-domain:jfunk42.com` property. Set
+`GOOGLE_SEARCH_CONSOLE_CREDENTIALS` or `GOOGLE_SEARCH_CONSOLE_PROPERTY` before running the scheduler
+to use a different credential file or property.
 
 ## Episode format and discovery
 

@@ -27,6 +27,9 @@ from email.message import EmailMessage
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from google.auth.transport.requests import AuthorizedSession
+from google.oauth2.service_account import Credentials
+
 FEEDS = (
     ("NASA", "https://www.nasa.gov/rss/dyn/breaking_news.rss"),
     ("ScienceDaily", "https://www.sciencedaily.com/rss/top/science.xml"),
@@ -46,6 +49,9 @@ HOST_SPEAKER = "HOST"
 COUNTERPOINT_SPEAKER = "COUNTERPOINT"
 QUIZ_PAGE_URL = "https://jfunk42.com/podcast-quizzes/"
 SITE_URL = "https://jfunk42.com"
+SEARCH_CONSOLE_CREDENTIALS = Path.home() / ".config/jfunk42/google-search-console-service-account.json"
+SEARCH_CONSOLE_PROPERTY = "sc-domain:jfunk42.com"
+SEARCH_CONSOLE_SCOPE = "https://www.googleapis.com/auth/webmasters"
 R2_REGION = "auto"
 LOUDNESS_FILTER = "dynaudnorm=f=100:g=31:p=0.95:m=100,loudnorm=I=-16:LRA=7:TP=-1.5"
 GLOSSARY_TERMS = {
@@ -956,6 +962,27 @@ def update_sitemap(sitemap: Path, canonical_url: str) -> None:
     sitemap.write_text(contents.replace(marker, f"  <url><loc>{html.escape(canonical_url)}</loc></url>\n{marker}", 1))
 
 
+def submit_sitemap_to_google(
+    credentials_path: Path,
+    property_url: str,
+    sitemap_url: str,
+) -> None:
+    if not credentials_path.is_file():
+        raise FileNotFoundError(f"Missing Google Search Console credentials: {credentials_path}")
+    credentials = Credentials.from_service_account_file(
+        credentials_path,
+        scopes=[SEARCH_CONSOLE_SCOPE],
+    )
+    endpoint = (
+        "https://www.googleapis.com/webmasters/v3/sites/"
+        f"{urllib.parse.quote(property_url, safe='')}/sitemaps/"
+        f"{urllib.parse.quote(sitemap_url, safe='')}"
+    )
+    response = AuthorizedSession(credentials).put(endpoint, timeout=30)
+    if response.status_code not in (200, 204):
+        raise RuntimeError(f"Google Search Console sitemap submission failed with HTTP {response.status_code}.")
+
+
 def publish_site_episode(
     repository: Path,
     quiz_catalog: Path,
@@ -1515,6 +1542,17 @@ def main() -> None:
         help="Public jfunk42.com base URL for transcript canonical URLs.",
     )
     parser.add_argument(
+        "--search-console-credentials",
+        type=Path,
+        default=SEARCH_CONSOLE_CREDENTIALS,
+        help="Service-account JSON used to submit the sitemap after a site publish.",
+    )
+    parser.add_argument(
+        "--search-console-property",
+        default=SEARCH_CONSOLE_PROPERTY,
+        help="Google Search Console URL-prefix or domain property for sitemap submission.",
+    )
+    parser.add_argument(
         "--cover-art",
         action="store_true",
         help="Generate a square PNG cover image based on the current episode.",
@@ -1638,6 +1676,11 @@ def main() -> None:
                 mp3,
                 cover_art,
                 args.site_url,
+            )
+            submit_sitemap_to_google(
+                args.search_console_credentials,
+                args.search_console_property,
+                f"{args.site_url.rstrip('/')}/sitemap.xml",
             )
         else:
             publish_podcast_episode(

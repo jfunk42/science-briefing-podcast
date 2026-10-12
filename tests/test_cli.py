@@ -41,6 +41,7 @@ from science_briefing_podcast.cli import (
     remove_production_cues,
     r2_object_key,
     send_episode_email,
+    submit_sitemap_to_google,
     speaker_segments,
     closing_segments,
     tts_input,
@@ -635,6 +636,43 @@ def test_transcript_discovery_updates_are_idempotent(tmp_path):
 
     assert archive.read_text().count("2026-10-12-01.html") == 1
     assert sitemap.read_text().count(canonical) == 1
+
+
+def test_submit_sitemap_to_google_uses_configured_property(tmp_path, monkeypatch):
+    credentials = tmp_path / "search-console.json"
+    credentials.write_text("{}")
+    captured = {}
+
+    class FakeCredentials:
+        @classmethod
+        def from_service_account_file(cls, path, scopes):
+            captured["credentials"] = (path, scopes)
+            return "credentials"
+
+    class FakeSession:
+        def __init__(self, credentials):
+            captured["session_credentials"] = credentials
+
+        def put(self, url, timeout):
+            captured["request"] = (url, timeout)
+            return type("Response", (), {"status_code": 204})()
+
+    monkeypatch.setattr("science_briefing_podcast.cli.Credentials", FakeCredentials)
+    monkeypatch.setattr("science_briefing_podcast.cli.AuthorizedSession", FakeSession)
+
+    submit_sitemap_to_google(
+        credentials,
+        "sc-domain:jfunk42.com",
+        "https://jfunk42.com/sitemap.xml",
+    )
+
+    assert captured["credentials"] == (credentials, ["https://www.googleapis.com/auth/webmasters"])
+    assert captured["session_credentials"] == "credentials"
+    assert captured["request"] == (
+        "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Ajfunk42.com/"
+        "sitemaps/https%3A%2F%2Fjfunk42.com%2Fsitemap.xml",
+        30,
+    )
 
 
 def test_r2_upload_uses_put_and_supports_an_object_prefix(tmp_path, monkeypatch):
