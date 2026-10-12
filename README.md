@@ -57,14 +57,64 @@ science-briefing --email-to james.c.funk@gmail.com
 To send the current saved episode without generating it again:
 
 ```bash
-science-briefing --send-existing 2026-09-17 --email-to james.c.funk@gmail.com
+science-briefing --send-existing 2026-09-17-14 --email-to james.c.funk@gmail.com
 ```
+
+New episodes use a 24-hour filename stamp (`YYYY-MM-DD-HH`), so multiple episodes generated on
+the same day have distinct files. Existing date-only episodes can still be sent with their
+original filename.
 
 ## Scheduled delivery
 
-`scripts/run-scheduled-episode.sh` loads the Gemini key, SMTP configuration, and music bed from
+`scripts/run-scheduled-episode.sh` loads the Gemini key, SMTP configuration, R2 configuration, and music bed from
 `~/.config/science-briefing-podcast/`, generates an episode, and emails its MP3, transcript, and
-show notes. If any generation step fails, it emails the error details instead. The scheduler
-configures this script for 2:00 AM MST (09:00 UTC) every Monday, Wednesday, Friday, and Saturday.
-The TTS prompt identifies the buffer track as production context, while FFmpeg mixes the actual
-buffer music under the opener and as the final outro after every episode.
+HTML show notes (`YYYY-MM-DD-HH-show-notes.html`). After both media files upload successfully, it
+updates the sibling `jfunk42.com` site with the quiz catalog (including its `transcriptUrl`), an
+escaped full-transcript page and archive entry, an RSS transcript link, and the sitemap. Those site
+paths are committed and pushed together in one atomic site commit before the success email.
+Publishing refuses to run when the site repository has uncommitted changes. Publishing uses
+`~/.config/github/git-credential-helper.sh`; the helper reads the token from
+`~/.config/github/token`, neither of which is stored in this repository. If any generation or
+publishing step fails, it emails the error details instead. A Gemini HTTP 402 failure additionally
+states that prepayment credits are depleted and links to AI Studio billing. It also attaches a square
+`YYYY-MM-DD-HH-cover.png` generated from the episode title and concepts in the podcast's
+bronze-and-cosmic-blue badge style. The scheduler configures this script for 2:00 AM MST
+(09:00 UTC) every Monday, Wednesday, Friday, and Saturday. FFmpeg uses the configured
+`~/.config/science-briefing-podcast/Street_Corner_Science.mp3` file for the short opener and then
+plays that complete track after the narration.
+
+The scheduled job runs the local Python generator directly and uses Gemini's REST API for every
+AI-generated artifact: the episode script, quiz, cover art, and TTS narration. It does not invoke
+or require a GitHub Copilot session, Copilot token budget, or an interactive terminal. As long as
+the Gemini project has available billing and quota, scheduled episodes can run while Copilot is
+unavailable.
+
+Create `~/.config/science-briefing-podcast/r2.conf` with S3-compatible Cloudflare R2 credentials:
+
+```bash
+R2_ENDPOINT_URL="https://ACCOUNT_ID.r2.cloudflarestorage.com"
+R2_BUCKET="jfunk42-science-brief"
+R2_PUBLIC_BASE_URL="https://podcast.jfunk42.com/jfunk42-science-brief"
+AWS_ACCESS_KEY_ID="..."
+AWS_SECRET_ACCESS_KEY="..."
+```
+
+The access key needs permission to write the bucket. Keep this file readable only by the scheduled
+account (for example, `chmod 600 ~/.config/science-briefing-podcast/r2.conf`). If the public URL
+maps a subdirectory of a shared bucket, set `R2_BUCKET` to that bucket and add
+`R2_OBJECT_PREFIX`, such as `R2_BUCKET="jfunk-podcast"` and
+`R2_OBJECT_PREFIX="jfunk42-science-brief"`.
+
+## Episode format and discovery
+
+The generator reads the current U.S. Google Trends RSS feed when selecting an episode. A trend
+phrase is used in the episode description only when it has specific lexical overlap with the
+source-backed science shortlist; unrelated trends are discarded rather than used as misleading
+SEO language.
+
+Every new transcript alternates labelled `HOST:` and `COUNTERPOINT:` blocks. The counterpoint
+voice must use the selected sources to test the host's conclusion, cover limitations or credible
+alternate interpretations, and avoid false balance. Rendering keeps each labelled turn separate
+and synthesizes it with its assigned voice. During the buffered closing music, the episode gives
+references, each voice restates its strongest argument, and listeners are invited to the
+corresponding quiz at `https://jfunk42.com/podcast-quizzes/`.

@@ -5,17 +5,24 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+from decimal import Decimal, ROUND_HALF_UP
+import hashlib
+import html
+import hmac
 import json
 import os
 import re
 import sqlite3
 import smtplib
+import struct
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.error
 import urllib.request
 import wave
+from dataclasses import dataclass, field
 from email.message import EmailMessage
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -24,7 +31,35 @@ FEEDS = (
     ("NASA", "https://www.nasa.gov/rss/dyn/breaking_news.rss"),
     ("ScienceDaily", "https://www.sciencedaily.com/rss/top/science.xml"),
 )
+GOOGLE_TRENDS_RSS = "https://trends.google.com/trending/rss?geo=US"
 WORDS_FOR_TWENTY_MINUTES = 2_600
+MINIMUM_SOURCES = 2
+QUIZ_QUESTION_COUNT = 3
+CHUNK_CROSSFADE_SECONDS = 0.2
+TTS_MAXIMUM_CHARACTERS = 3_000
+IMAGE_GENERATION_ATTEMPTS = 3
+TTS_GENERATION_ATTEMPTS = 3
+TTS_TIMEOUT_SECONDS = 300
+TTS_VOICE = "Kore"
+COUNTERPOINT_TTS_VOICE = "Puck"
+HOST_SPEAKER = "HOST"
+COUNTERPOINT_SPEAKER = "COUNTERPOINT"
+QUIZ_PAGE_URL = "https://jfunk42.com/podcast-quizzes/"
+SITE_URL = "https://jfunk42.com"
+R2_REGION = "auto"
+LOUDNESS_FILTER = "dynaudnorm=f=100:g=31:p=0.95:m=100,loudnorm=I=-16:LRA=7:TP=-1.5"
+GLOSSARY_TERMS = {
+    "core accretion": "A planet-formation model in which a solid core gradually gathers gas and dust.",
+    "dark matter": "Unseen matter inferred from its gravitational effects on stars, galaxies, and light.",
+    "ejecta": "Rock and dust thrown outward by an impact or eruption.",
+    "gravitational instability": "A rapid planet-formation pathway in which part of a disk collapses under its own gravity.",
+    "hubble tension": "The unresolved difference between two precise ways of measuring the universe's expansion rate.",
+    "lunar regolith": "The Moon's loose surface layer of dust, broken rock, and debris.",
+    "protoplanetary disk": "A rotating disk of gas and dust around a young star where planets can form.",
+    "quantum gravity": "A still-unfinished theory intended to describe gravity using quantum physics.",
+    "thermal inertia": "How slowly or quickly a material changes temperature when its surroundings heat or cool.",
+    "velocity kink": "A localized change in gas motion that can reveal the gravitational pull of an otherwise unseen planet.",
+}
 PODCAST_NAME = "jFunk42 Science Brief"
 INTRODUCTION = """Welcome to jFunk42 Science Brief. Feel free to skip this 30-second intro.
 This podcast is an AI-generated summary of recent science discoveries, created to help you
@@ -34,17 +69,101 @@ compare sources, and follow the work of the scientists themselves. That is the b
 truly informed. Now, let's begin."""
 
 
+@dataclass
+class GeminiUsage:
+    requests_by_model: dict[str, int] = field(default_factory=dict)
+    prompt_tokens: int = 0
+    output_tokens: int = 0
+    cached_tokens: int = 0
+    total_tokens: int = 0
+    received_usage_metadata: bool = False
+
+    def record(self, model: str, response: dict) -> None:
+        self.requests_by_model[model] = self.requests_by_model.get(model, 0) + 1
+        metadata = response.get("usage_metadata") or response.get("usageMetadata")
+        if not isinstance(metadata, dict):
+            return
+        self.received_usage_metadata = True
+
+        def token_count(*names: str) -> int:
+            for name in names:
+                value = metadata.get(name)
+                if isinstance(value, int):
+                    return value
+            return 0
+
+        self.prompt_tokens += token_count("prompt_token_count", "promptTokenCount", "input_token_count", "inputTokenCount")
+        self.output_tokens += token_count(
+            "candidates_token_count", "candidatesTokenCount", "output_token_count", "outputTokenCount"
+        )
+        self.cached_tokens += token_count("cached_content_token_count", "cachedContentTokenCount")
+        self.total_tokens += token_count("total_token_count", "totalTokenCount")
+
+    def email_report(self) -> str:
+        models = ", ".join(
+            f"{model} ({count})" for model, count in sorted(self.requests_by_model.items())
+        ) or "none"
+        if not self.received_usage_metadata:
+            gemini_tokens = "Gemini did not return token metadata for this run."
+            cost = "Estimated Gemini cost: unavailable because the API returned no token metadata."
+            remaining = "Gemini tokens remaining: unavailable; the API does not expose quota remaining."
+        else:
+            gemini_tokens = (
+                f"Gemini tokens — input: {self.prompt_tokens:,}; output: {self.output_tokens:,}; "
+                f"cached: {self.cached_tokens:,}; total: {self.total_tokens:,}."
+            )
+            input_price = os.environ.get("GEMINI_INPUT_USD_PER_MILLION_TOKENS")
+            output_price = os.environ.get("GEMINI_OUTPUT_USD_PER_MILLION_TOKENS")
+            if input_price and output_price:
+                try:
+                    estimated_cost = (
+                        Decimal(self.prompt_tokens) * Decimal(input_price)
+                        + Decimal(self.output_tokens) * Decimal(output_price)
+                    ) / Decimal(1_000_000)
+                except (ArithmeticError, ValueError):
+                    cost = "Estimated Gemini cost: unavailable; configured token prices are invalid."
+                else:
+                    cost = (
+                        "Estimated Gemini cost: $"
+                        f"{estimated_cost.quantize(Decimal('0.0001'), rounding=ROUND_HALF_UP):.4f}."
+                    )
+            else:
+                cost = (
+                    "Estimated Gemini cost: unavailable; set GEMINI_INPUT_USD_PER_MILLION_TOKENS and "
+                    "GEMINI_OUTPUT_USD_PER_MILLION_TOKENS to calculate it."
+                )
+            budget = os.environ.get("GEMINI_TOKEN_BUDGET")
+            if budget and budget.isdecimal():
+                remaining = f"Gemini tokens remaining from configured run budget: {max(0, int(budget) - self.total_tokens):,}."
+            else:
+                remaining = "Gemini tokens remaining: unavailable; the API does not expose quota remaining."
+        return (
+            "Usage details\n"
+            f"Gemini requests: {models}.\n"
+            f"{gemini_tokens}\n"
+            f"{cost}\n"
+            f"{remaining}\n"
+            "GitHub Copilot usage: 0 tokens, $0.00; this scheduled generator invokes Gemini directly and "
+            "does not use a Copilot session. Copilot tokens remaining: not applicable."
+        )
+
+
+active_gemini_usage: GeminiUsage | None = None
+
+
 def fetch(
     url: str,
     *,
     headers: dict[str, str] | None = None,
     data: bytes | None = None,
     timeout: int = 30,
+    method: str | None = None,
 ) -> bytes:
     request = urllib.request.Request(
         url,
         data=data,
         headers={"User-Agent": "science-briefing-podcast/0.1", **(headers or {})},
+        method=method,
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -71,6 +190,33 @@ def recent_candidates(history: sqlite3.Connection) -> list[dict[str, str]]:
     return candidates
 
 
+def recent_google_trends() -> list[str]:
+    root = ET.fromstring(fetch(GOOGLE_TRENDS_RSS))
+    return [
+        title
+        for item in root.findall(".//item")
+        if (title := (item.findtext("title") or "").strip())
+    ]
+
+
+def relevant_trend_terms(candidates: list[dict[str, str]], trends: list[str]) -> list[str]:
+    source_text = " ".join(
+        f"{candidate.get('title', '')} {candidate.get('description', '')}" for candidate in candidates[:20]
+    ).casefold()
+    source_terms = set(re.findall(r"[a-z0-9][a-z0-9'-]{2,}", source_text))
+    relevant = []
+    for trend in trends:
+        trend_terms = set(re.findall(r"[a-z0-9][a-z0-9'-]{2,}", trend.casefold()))
+        overlap = source_terms.intersection(trend_terms)
+        if len(overlap) >= 2 or any(len(term) >= 8 for term in overlap):
+            relevant.append(trend)
+    return relevant[:5]
+
+
+def episode_stamp(now: dt.datetime | None = None) -> str:
+    return (now or dt.datetime.now()).strftime("%Y-%m-%d-%H")
+
+
 def gemini_interaction(api_key: str, model: str, payload: dict, timeout: int = 180) -> dict:
     request_url = "https://generativelanguage.googleapis.com/v1beta/interactions"
     body = json.dumps({"model": model, **payload}).encode()
@@ -80,7 +226,10 @@ def gemini_interaction(api_key: str, model: str, payload: dict, timeout: int = 1
         data=body,
         timeout=timeout,
     )
-    return json.loads(response)
+    result = json.loads(response)
+    if active_gemini_usage is not None:
+        active_gemini_usage.record(model, result)
+    return result
 
 
 def interaction_text(response: dict) -> str:
@@ -105,28 +254,774 @@ def interaction_audio(response: dict) -> str:
     raise ValueError("Gemini response did not contain audio.")
 
 
-def write_script(api_key: str, candidates: list[dict[str, str]]) -> tuple[dict[str, str], str]:
+def interaction_image(response: dict) -> str:
+    image = response.get("output_image", {})
+    if isinstance(image, dict) and image.get("data"):
+        return image["data"]
+    for step in response.get("steps", []):
+        for item in step.get("content", []):
+            candidate = item.get("inline_data") or item.get("inlineData")
+            if candidate and candidate.get("data"):
+                return candidate["data"]
+            if item.get("data"):
+                return item["data"]
+    raise ValueError("Gemini response did not contain an image.")
+
+
+def png_dimensions(data: bytes) -> tuple[int, int]:
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        raise ValueError("Image is not a PNG.")
+    return struct.unpack(">II", data[16:24])
+
+
+def write_cover_image(image: bytes, destination: Path) -> None:
+    if image[:8] == b"\x89PNG\r\n\x1a\n":
+        destination.write_bytes(image)
+    elif image[:2] == b"\xff\xd8":
+        source = destination.with_suffix(".source.jpg")
+        try:
+            source.write_bytes(image)
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(source), "-frames:v", "1", str(destination)],
+                check=True,
+            )
+        finally:
+            source.unlink(missing_ok=True)
+    else:
+        raise ValueError("Gemini did not return a PNG or JPEG cover image.")
+
+    width, height = png_dimensions(destination.read_bytes())
+    if width != height:
+        destination.unlink(missing_ok=True)
+        raise ValueError(f"Gemini returned non-square cover art: {width}x{height}.")
+
+
+def write_episode_art(api_key: str, episode: dict[str, object], destination: Path) -> None:
+    concepts = [
+        concept for concept in episode.get("concepts", [])
+        if isinstance(concept, str)
+    ][:3]
+    sources = [
+        source["title"] for source in episode.get("sources", [])
+        if isinstance(source, dict) and isinstance(source.get("title"), str)
+    ][:2]
+    prompt = f"""Create a square 1:1 podcast cover-art icon for this jFunk42 Science Brief episode.
+
+Episode title: {episode["title"]}
+Key concepts: {", ".join(concepts)}
+Source context: {", ".join(sources)}
+
+Use the episode concepts to create one clear visual centerpiece. Keep this established house style:
+modern vector illustration; a centered metallic bronze science emblem; stylized scientific
+instruments and symbols relevant to this episode; glowing neon-blue atomic orbit rings; deep
+cosmic blue and navy background; glowing light trails; subtle star fields; small floating planets,
+DNA accents, and a satellite where appropriate; electric cyan, deep sapphire blue, gold, and warm
+amber; clean graphic line art; glossy metallic textures; subtle lens flare; soft outer neon glow;
+a sleek rectangular border; high contrast and sharp professional digital badge detail.
+
+Do not use any words, letters, numbers, logos, watermarks, or copyrighted characters. The image
+must be square and suitable for a podcast episode cover."""
+    for attempt in range(1, IMAGE_GENERATION_ATTEMPTS + 1):
+        response = gemini_interaction(
+            api_key,
+            "gemini-3.1-flash-image",
+            {"input": [{"type": "text", "text": prompt}]},
+        )
+        try:
+            image = base64.b64decode(interaction_image(response), validate=True)
+        except ValueError:
+            if attempt == IMAGE_GENERATION_ATTEMPTS:
+                raise RuntimeError(
+                    f"Gemini did not return cover-art image data after {attempt} attempts."
+                ) from None
+            continue
+        break
+    write_cover_image(image, destination)
+
+
+def write_script(
+    api_key: str, candidates: list[dict[str, str]], trend_terms: list[str] | None = None
+) -> tuple[dict[str, object], str]:
     shortlist = json.dumps(candidates[:20], indent=2)
-    prompt = f"""You are writing a single-narrator episode of {PODCAST_NAME}, a clear and
-engaging science-news podcast. Choose one compelling, recent science discovery from this RSS
-shortlist. Do not choose a topic that is not present. Return a podcast transcript of about
-{WORDS_FOR_TWENTY_MINUTES} words, with a concise title on the first line prefixed
-`TITLE:` and a source URL on the second line prefixed `SOURCE:`. The transcript must contain
-only spoken narration: do not include music cues, stage directions, sound-effect instructions,
-host labels, or bracketed production notes. Be accurate, explain uncertainty, and do not invent
-findings or citations.
+    trend_terms = trend_terms or []
+    prompt = f"""You are writing a two-voice episode of {PODCAST_NAME}, a clear and
+engaging science-news podcast. Build the episode around one compelling, recent scientific theme
+supported by at least {MINIMUM_SOURCES} distinct items in this RSS shortlist. Use the sources to
+corroborate, contrast, or add necessary context; do not present unrelated discoveries as one
+story. Do not use facts or URLs that are not in the shortlist. Return this exact header format:
+
+TITLE: concise episode title
+SOURCES: JSON array containing two to four source URLs copied exactly from the shortlist
+CONCEPTS: JSON array of three to five concise, plain-language concepts explained in the episode
+GLOSSARY: JSON array of three to five objects, each with `term` and `definition` keys. Define
+specialist terms that a typical listener may not know in one concise sentence. Do not include
+ordinary words or duplicate the concepts.
+DESCRIPTION: one accurate, search-friendly sentence describing the episode and its scientific
+theme. It must not overstate the evidence. If TREND_TERMS is nonempty, include at least one of
+those exact phrases in this description.
+TREND_TERMS: JSON array of zero to three phrases selected only from the relevant Google Trends
+phrases below. Use a phrase only when it is genuinely relevant to the selected science story.
+HOST_TAKEAWAY: one source-supported sentence that states the host's strongest conclusion.
+COUNTERPOINT_TAKEAWAY: one source-supported sentence that states the counterpoint's strongest
+qualification, limitation, or alternate interpretation.
+
+Then provide a podcast transcript of about {WORDS_FOR_TWENTY_MINUTES} words. The transcript must
+contain only spoken narration. Every spoken block must begin with either `HOST:` or
+`COUNTERPOINT:` on its own line; alternate speakers several times. The HOST explains the evidence.
+The COUNTERPOINT is a thoughtful, research-grounded second voice that tests assumptions, explains
+methodological limits, and presents credible alternate interpretations using only the selected
+sources. Do not create a false balance: do not contradict well-supported evidence without source
+support. Do not include music cues, stage directions, sound-effect instructions, or bracketed
+production notes. Be accurate, explain uncertainty, and do not invent findings or citations.
+
+Relevant Google Trends phrases: {json.dumps(trend_terms)}
 
 {shortlist}"""
-    output = interaction_text(gemini_interaction(api_key, "gemini-3.5-flash", {"input": prompt}))
-    lines = output.splitlines()
-    title = next((line.removeprefix("TITLE:").strip() for line in lines if line.startswith("TITLE:")), "")
-    source = next((line.removeprefix("SOURCE:").strip() for line in lines if line.startswith("SOURCE:")), "")
-    if not title or not source:
-        raise ValueError("Gemini response must begin with TITLE: and SOURCE: lines.")
-    transcript = remove_production_cues(
-        "\n".join(line for line in lines if not line.startswith(("TITLE:", "SOURCE:")))
+    retry_prompt = f"""{prompt}
+
+Formatting is required: put every metadata header at the beginning of a separate line. SOURCES,
+CONCEPTS, GLOSSARY, and TREND_TERMS must be valid JSON arrays, not Markdown lists. Return the
+speaker-labelled transcript only after COUNTERPOINT_TAKEAWAY is complete."""
+    for request_prompt in (prompt, retry_prompt):
+        output = interaction_text(
+            gemini_interaction(api_key, "gemini-3.5-flash", {"input": request_prompt})
+        )
+        parsed = parse_episode_output(output, candidates, allowed_trend_terms=trend_terms)
+        if parsed:
+            return parsed
+    raise ValueError("Gemini response must include valid episode metadata and a two-voice transcript.")
+
+
+def parse_episode_output(
+    output: str, candidates: list[dict[str, str]], allowed_trend_terms: list[str] | None = None
+) -> tuple[dict[str, object], str] | None:
+    header_pattern = re.compile(
+        r"(?mi)^\s*(?:\*\*)?(TITLE|SOURCES|CONCEPTS|GLOSSARY|DESCRIPTION|TREND_TERMS|"
+        r"HOST_TAKEAWAY|COUNTERPOINT_TAKEAWAY)\s*:\s*(?:\*\*)?\s*"
     )
-    return {"title": title, "url": source}, transcript
+    matches = {match.group(1).upper(): match for match in header_pattern.finditer(output)}
+    required_headers = {
+        "TITLE", "SOURCES", "CONCEPTS", "GLOSSARY", "DESCRIPTION", "TREND_TERMS",
+        "HOST_TAKEAWAY", "COUNTERPOINT_TAKEAWAY",
+    }
+    if set(matches) != required_headers:
+        return None
+
+    spans = []
+    text_headers = ("TITLE", "DESCRIPTION", "HOST_TAKEAWAY", "COUNTERPOINT_TAKEAWAY")
+    text_values = {}
+    for name in text_headers:
+        end = output.find("\n", matches[name].end())
+        end = len(output) if end == -1 else end
+        text_values[name] = output[matches[name].end():end].strip()
+        spans.append((matches[name].start(), end))
+
+    title = text_values["TITLE"]
+    values: dict[str, object] = {}
+    decoder = json.JSONDecoder()
+    for name in ("SOURCES", "CONCEPTS", "GLOSSARY", "TREND_TERMS"):
+        match = matches[name]
+        try:
+            value, consumed = decoder.raw_decode(output[match.end():].lstrip())
+        except json.JSONDecodeError:
+            return None
+        leading_whitespace = len(output[match.end():]) - len(output[match.end():].lstrip())
+        values[name] = value
+        spans.append((match.start(), match.end() + leading_whitespace + consumed))
+
+    sources = values["SOURCES"]
+    concepts = values["CONCEPTS"]
+    glossary = values["GLOSSARY"]
+    trend_terms = values["TREND_TERMS"]
+    available_sources = {candidate["url"]: candidate for candidate in candidates[:20]}
+    if (
+        not all(text_values.values())
+        or not isinstance(sources, list)
+        or not isinstance(concepts, list)
+        or not isinstance(glossary, list)
+        or not isinstance(trend_terms, list)
+    ):
+        return None
+    if len(sources) < MINIMUM_SOURCES or len(set(sources)) != len(sources):
+        return None
+    if any(not isinstance(url, str) or url not in available_sources for url in sources):
+        return None
+    if not 3 <= len(concepts) <= 5 or not all(isinstance(concept, str) and concept.strip() for concept in concepts):
+        return None
+    if not 3 <= len(glossary) <= 5 or not all(
+        isinstance(entry, dict)
+        and isinstance(entry.get("term"), str)
+        and entry["term"].strip()
+        and isinstance(entry.get("definition"), str)
+        and entry["definition"].strip()
+        for entry in glossary
+    ):
+        return None
+    if len(trend_terms) > 3 or not all(isinstance(term, str) and term.strip() for term in trend_terms):
+        return None
+    if allowed_trend_terms is not None and any(term not in allowed_trend_terms for term in trend_terms):
+        return None
+    if trend_terms and not any(term.casefold() in text_values["DESCRIPTION"].casefold() for term in trend_terms):
+        return None
+    transcript = output
+    for start, end in sorted(spans, reverse=True):
+        transcript = transcript[:start] + transcript[end:]
+    transcript = remove_production_cues(transcript.strip())
+    speakers = speaker_segments(transcript)
+    if not transcript or {speaker for speaker, _ in speakers} != {HOST_SPEAKER, COUNTERPOINT_SPEAKER}:
+        return None
+    return {
+        "title": title,
+        "sources": [available_sources[url] for url in sources],
+        "concepts": concepts,
+        "glossary": glossary,
+        "description": text_values["DESCRIPTION"],
+        "trend_terms": trend_terms,
+        "host_takeaway": text_values["HOST_TAKEAWAY"],
+        "counterpoint_takeaway": text_values["COUNTERPOINT_TAKEAWAY"],
+    }, transcript
+
+
+def parse_json_header(lines: list[str], prefix: str) -> object | None:
+    value = next((line.removeprefix(prefix).strip() for line in lines if line.startswith(prefix)), "")
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return None
+
+
+def parse_json_response(text: str) -> object | None:
+    cleaned = text.strip()
+    if cleaned.startswith("```") and cleaned.endswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        return None
+
+
+def quiz_payload_is_valid(payload: object, source_urls: set[str]) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if not isinstance(payload.get("description"), str) or not payload["description"].strip():
+        return False
+    if not isinstance(payload.get("tags"), list) or not payload["tags"]:
+        return False
+    questions = payload.get("questions")
+    if not isinstance(questions, list) or len(questions) != QUIZ_QUESTION_COUNT:
+        return False
+
+    for question in questions:
+        if not isinstance(question, dict) or not isinstance(question.get("question"), str):
+            return False
+        choices = question.get("choices")
+        if not isinstance(choices, list) or len(choices) != 4:
+            return False
+        correct = [choice for choice in choices if isinstance(choice, dict) and choice.get("correct") is True]
+        if len(correct) != 1:
+            return False
+        for choice in choices:
+            if not isinstance(choice, dict):
+                return False
+            if not isinstance(choice.get("text"), str) or not choice["text"].strip():
+                return False
+            if not isinstance(choice.get("explanation"), str) or not choice["explanation"].strip():
+                return False
+        source = correct[0].get("source")
+        if (
+            not isinstance(source, dict)
+            or not isinstance(source.get("label"), str)
+            or not source["label"].strip()
+            or not isinstance(source.get("url"), str)
+            or source["url"] not in source_urls
+        ):
+            return False
+    return True
+
+
+def write_quiz(api_key: str, episode: dict[str, object], transcript: str, published_at: str) -> dict[str, object]:
+    sources = [
+        {"title": source["title"], "url": source["url"]}
+        for source in episode.get("sources", [])
+        if isinstance(source, dict) and isinstance(source.get("title"), str) and isinstance(source.get("url"), str)
+    ]
+    if not sources:
+        raise ValueError("Cannot create a quiz without source URLs.")
+
+    prompt = f"""Create a multiple-choice quiz for this science podcast episode. Return only a JSON object
+with this exact shape:
+{{
+  "description": "one-sentence quiz description",
+  "tags": ["two to four short topic tags"],
+  "questions": [
+    {{
+      "question": "question text",
+      "choices": [
+        {{
+          "text": "answer text",
+          "correct": true,
+          "explanation": "why this answer is correct",
+          "source": {{"label": "source title", "url": "source URL"}}
+        }},
+        {{
+          "text": "answer text",
+          "correct": false,
+          "explanation": "why this answer is wrong"
+        }}
+      ]
+    }}
+  ]
+}}
+
+Create exactly {QUIZ_QUESTION_COUNT} questions and exactly four choices per question. Each question
+must have exactly one correct choice. Wrong choices must explain specifically why they are wrong.
+For each correct choice, use a source URL copied exactly from the approved sources below. Use only
+facts supported by the podcast transcript and approved sources; do not invent facts, URLs, or
+citations. The quiz title is supplied separately and must not be included in the JSON.
+
+Use this approved, accurate episode description unchanged as the JSON description:
+{episode.get("description", "")}
+
+Approved sources:
+{json.dumps(sources, indent=2)}
+
+Podcast transcript:
+{transcript}"""
+    payload = parse_json_response(
+        interaction_text(gemini_interaction(api_key, "gemini-3.5-flash", {"input": prompt}))
+    )
+    source_urls = {source["url"] for source in sources}
+    if not quiz_payload_is_valid(payload, source_urls):
+        raise ValueError("Gemini returned an invalid quiz payload.")
+    return {
+        "title": episode["title"],
+        "publishedAt": published_at,
+        **payload,
+        "description": episode["description"],
+    }
+
+
+def update_quiz_catalog(destination: Path, quiz: dict[str, object]) -> None:
+    existing = json.loads(destination.read_text()) if destination.exists() else []
+    if not isinstance(existing, list):
+        raise ValueError(f"Quiz catalog is not an array: {destination}")
+    updated = [entry for entry in existing if isinstance(entry, dict) and entry.get("title") != quiz["title"]]
+    updated.append(quiz)
+    updated.sort(key=lambda entry: str(entry.get("publishedAt", "")), reverse=True)
+    destination.write_text(f"{json.dumps(updated, indent=2)}\n")
+
+
+def quiz_url(base_url: str, title: str) -> str:
+    return f"{base_url.rstrip('/')}/#{urllib.parse.quote(title, safe='')}"
+
+
+def publish_repository_file(repository: Path, file: Path, message: str) -> None:
+    repository = repository.resolve()
+    file = file.resolve()
+    try:
+        file_path = file.relative_to(repository)
+    except ValueError as error:
+        raise ValueError("Published file must be inside its repository.") from error
+    helper = Path.home() / ".config/github/git-credential-helper.sh"
+    if not helper.is_file():
+        raise FileNotFoundError(f"Missing GitHub credential helper: {helper}")
+
+    subprocess.run(["git", "-C", str(repository), "add", "--", str(file_path)], check=True)
+    staged = subprocess.run(
+        ["git", "-C", str(repository), "diff", "--cached", "--quiet", "--", str(file_path)],
+        check=False,
+    )
+    if staged.returncode == 0:
+        return
+    if staged.returncode != 1:
+        raise RuntimeError("Unable to inspect staged publish changes.")
+    subprocess.run(
+        [
+            "git", "-C", str(repository), "commit", "--only",
+            "-m", message, "--", str(file_path),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git", "-C", str(repository),
+            "-c", f"credential.helper=!{helper}",
+            "push", "origin", "main",
+        ],
+        check=True,
+    )
+
+
+def ensure_clean_repository(repository: Path) -> None:
+    result = subprocess.run(
+        ["git", "-C", str(repository), "status", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    if result.stdout.strip():
+        raise RuntimeError(f"Refusing to publish from a dirty repository: {repository}")
+
+
+def publish_repository_files(repository: Path, files: list[Path], message: str) -> None:
+    repository = repository.resolve()
+    paths = []
+    for file in files:
+        try:
+            paths.append(str(file.resolve().relative_to(repository)))
+        except ValueError as error:
+            raise ValueError("Published file must be inside its repository.") from error
+    helper = Path.home() / ".config/github/git-credential-helper.sh"
+    if not helper.is_file():
+        raise FileNotFoundError(f"Missing GitHub credential helper: {helper}")
+
+    subprocess.run(["git", "-C", str(repository), "add", "--", *paths], check=True)
+    staged = subprocess.run(
+        ["git", "-C", str(repository), "diff", "--cached", "--quiet", "--", *paths],
+        check=False,
+    )
+    if staged.returncode == 0:
+        return
+    if staged.returncode != 1:
+        raise RuntimeError("Unable to inspect staged publish changes.")
+    subprocess.run(
+        ["git", "-C", str(repository), "commit", "--only", "-m", message, "--", *paths],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repository), "-c", f"credential.helper=!{helper}", "push", "origin", "main"],
+        check=True,
+    )
+
+
+def publish_quiz_catalog(repository: Path, catalog: Path, title: str) -> None:
+    publish_repository_file(repository, catalog, f"Publish podcast quiz: {title}")
+
+
+def r2_configuration() -> tuple[str, str, str, str, str]:
+    required = (
+        "R2_ENDPOINT_URL",
+        "R2_BUCKET",
+        "R2_PUBLIC_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+    )
+    missing = [name for name in required if not os.environ.get(name)]
+    if missing:
+        raise RuntimeError(f"Missing R2 configuration: {', '.join(missing)}.")
+    return (
+        os.environ["R2_ENDPOINT_URL"],
+        os.environ["R2_BUCKET"],
+        os.environ["R2_PUBLIC_BASE_URL"],
+        os.environ["AWS_ACCESS_KEY_ID"],
+        os.environ["AWS_SECRET_ACCESS_KEY"],
+    )
+
+
+def _signing_key(secret: str, date: str) -> bytes:
+    key = ("AWS4" + secret).encode()
+    for value in (date, R2_REGION, "s3", "aws4_request"):
+        key = hmac.new(key, value.encode(), hashlib.sha256).digest()
+    return key
+
+
+def r2_object_key(object_key: str) -> str:
+    prefix = os.environ.get("R2_OBJECT_PREFIX", "").strip("/")
+    if not prefix:
+        return object_key
+    if ".." in Path(prefix).parts:
+        raise ValueError(f"Invalid R2 object prefix: {prefix}")
+    return f"{prefix}/{object_key}"
+
+
+def upload_to_r2(source: Path, object_key: str, content_type: str) -> None:
+    endpoint, bucket, _, access_key, secret_key = r2_configuration()
+    if not source.is_file():
+        raise FileNotFoundError(f"Cannot upload missing file: {source}")
+    if not object_key or object_key.startswith("/") or ".." in Path(object_key).parts:
+        raise ValueError(f"Invalid R2 object key: {object_key}")
+
+    payload = source.read_bytes()
+    payload_hash = hashlib.sha256(payload).hexdigest()
+    now = dt.datetime.now(dt.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date = now.strftime("%Y%m%d")
+    url = (
+        f"{endpoint.rstrip('/')}/{urllib.parse.quote(bucket, safe='-_.~')}/"
+        f"{urllib.parse.quote(object_key, safe='/-_.~')}"
+    )
+    parsed = urllib.parse.urlsplit(url)
+    canonical_headers = (
+        f"content-type:{content_type}\n"
+        f"host:{parsed.netloc}\n"
+        f"x-amz-content-sha256:{payload_hash}\n"
+        f"x-amz-date:{amz_date}\n"
+    )
+    signed_headers = "content-type;host;x-amz-content-sha256;x-amz-date"
+    canonical_request = "\n".join(
+        (
+            "PUT",
+            parsed.path,
+            "",
+            canonical_headers,
+            signed_headers,
+            payload_hash,
+        )
+    )
+    credential_scope = f"{date}/{R2_REGION}/s3/aws4_request"
+    string_to_sign = "\n".join(
+        (
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode()).hexdigest(),
+        )
+    )
+    signature = hmac.new(_signing_key(secret_key, date), string_to_sign.encode(), hashlib.sha256).hexdigest()
+    authorization = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    fetch(
+        url,
+        headers={
+            "Authorization": authorization,
+            "Content-Type": content_type,
+            "x-amz-content-sha256": payload_hash,
+            "x-amz-date": amz_date,
+        },
+        data=payload,
+        timeout=120,
+        method="PUT",
+    )
+
+
+def podcast_duration(audio: Path) -> str:
+    result = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(audio),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    seconds = max(0, round(float(result.stdout.strip())))
+    return f"{seconds // 3600}:{(seconds % 3600) // 60:02}:{seconds % 60:02}" if seconds >= 3600 else (
+        f"{seconds // 60}:{seconds % 60:02}"
+    )
+
+
+def transcript_url(site_url: str, stamp: str) -> str:
+    return f"{site_url.rstrip('/')}/podcasts/science-brief/transcripts/{urllib.parse.quote(stamp)}.html"
+
+
+def rss_item(
+    topic: dict[str, object],
+    stamp: str,
+    audio: Path,
+    duration: str,
+    public_base_url: str,
+    site_url: str = SITE_URL,
+) -> str:
+    title = str(topic["title"])
+    description = str(topic.get("description") or "An AI-generated, source-backed science briefing.")
+    quiz = quiz_url(QUIZ_PAGE_URL, title)
+    transcript = transcript_url(site_url, stamp)
+    base = public_base_url.rstrip("/")
+    audio_url = f"{base}/episodes/{urllib.parse.quote(audio.name)}"
+    art_url = f"{base}/artwork/{urllib.parse.quote(f'{stamp}-cover.png')}"
+    pub_date = dt.datetime.strptime(stamp, "%Y-%m-%d-%H").replace(tzinfo=dt.timezone.utc)
+    content = (
+        f"<p>{html.escape(description)}</p><p><a href=\"{html.escape(quiz, quote=True)}\">"
+        "Read the sources and take the episode quiz.</a></p>"
+        f"<p><a href=\"{html.escape(transcript, quote=True)}\">Read the full transcript.</a></p>"
+    )
+    return f"""    <item>
+      <title>{html.escape(title)}</title>
+      <description><![CDATA[{description.replace(']]>', ']]&gt;')}]]></description>
+      <content:encoded><![CDATA[{content}]]></content:encoded>
+      <link>{html.escape(quiz)}</link>
+      <guid isPermaLink="false">jfunk42-science-brief-{stamp}</guid>
+      <pubDate>{pub_date.strftime("%a, %d %b %Y %H:%M:%S +0000")}</pubDate>
+      <enclosure url="{html.escape(audio_url, quote=True)}" length="{audio.stat().st_size}" type="audio/mpeg"/>
+      <itunes:title>{html.escape(title)}</itunes:title>
+      <itunes:episodeType>full</itunes:episodeType>
+      <itunes:explicit>false</itunes:explicit>
+      <itunes:duration>{duration}</itunes:duration>
+      <itunes:image href="{html.escape(art_url, quote=True)}"/>
+    </item>
+
+"""
+
+
+def update_rss_feed(
+    feed: Path, topic: dict[str, object], stamp: str, audio: Path, duration: str, site_url: str = SITE_URL
+) -> bool:
+    if not feed.is_file():
+        raise FileNotFoundError(f"RSS feed does not exist: {feed}")
+    _, _, public_base_url, _, _ = r2_configuration()
+    contents = feed.read_text()
+    guid = f"jfunk42-science-brief-{stamp}"
+    if f"<guid isPermaLink=\"false\">{guid}</guid>" in contents:
+        return False
+    build_date = dt.datetime.strptime(stamp, "%Y-%m-%d-%H").replace(tzinfo=dt.timezone.utc)
+    contents = re.sub(
+        r"(<lastBuildDate>).*?(</lastBuildDate>)",
+        rf"\g<1>{build_date.strftime('%a, %d %b %Y %H:%M:%S +0000')}\g<2>",
+        contents,
+        count=1,
+    )
+    marker = "    <item>\n"
+    if marker not in contents:
+        raise ValueError(f"RSS feed has no item insertion point: {feed}")
+    feed.write_text(contents.replace(marker, rss_item(topic, stamp, audio, duration, public_base_url, site_url) + marker, 1))
+    return True
+
+
+def rss_feed_has_episode(feed: Path, stamp: str) -> bool:
+    return f"<guid isPermaLink=\"false\">jfunk42-science-brief-{stamp}</guid>" in feed.read_text()
+
+
+def render_transcript_page(
+    topic: dict[str, object], transcript: str, stamp: str, site_url: str = SITE_URL, quiz_link: str | None = None
+) -> str:
+    title = str(topic["title"])
+    description = str(topic.get("description") or f"Full transcript for {title}.")
+    quiz_html = (
+        f'\n        <a class="button-link secondary-button" href="{html.escape(quiz_link, quote=True)}">'
+        "Take the related quiz</a>"
+        if quiz_link else ""
+    )
+    canonical = transcript_url(site_url, stamp)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="{html.escape(description, quote=True)}">
+  <link rel="stylesheet" href="../../../styles.css">
+  <link rel="canonical" href="{html.escape(canonical, quote=True)}">
+  <title>{html.escape(title)} | {PODCAST_NAME}</title>
+  <script defer src="/ga4.js"></script>
+</head>
+<body>
+  <main class="page">
+    <section class="hero">
+      <p class="eyebrow">Full transcript</p>
+      <h1>{html.escape(title)}</h1>
+      <p class="hero-actions">
+        <a class="button-link" href="../">Back to Science Brief</a>{quiz_html}
+      </p>
+    </section>
+    <section class="details">
+      <div class="transcript-content">{html.escape(transcript)}</div>
+    </section>
+  </main>
+</body>
+</html>
+"""
+
+
+def update_transcript_archive(archive: Path, topic: dict[str, object], stamp: str, quiz_link: str | None = None) -> None:
+    contents = archive.read_text()
+    entry = (
+        f'        <li><a class="text-link" href="{html.escape(stamp, quote=True)}.html">{html.escape(str(topic["title"]))}</a>'
+        + (
+            f' <a class="text-link" href="{html.escape(quiz_link, quote=True)}">Take the quiz</a>'
+            if quiz_link else ""
+        )
+        + "</li>"
+    )
+    pattern = rf"        <li><a class=\"text-link\" href=\"{re.escape(stamp)}\.html\">.*?</li>\n?"
+    contents, count = re.subn(pattern, "", contents)
+    contents, inserted = re.subn(
+        r"(?m)^(\s*<ul>\n)",
+        rf"\1{entry}\n",
+        contents,
+        count=1,
+    )
+    if not inserted:
+        raise ValueError(f"Transcript archive has no list insertion point: {archive}")
+    archive.write_text(contents)
+
+
+def update_sitemap(sitemap: Path, canonical_url: str) -> None:
+    contents = sitemap.read_text()
+    if canonical_url in contents:
+        return
+    marker = "</urlset>"
+    if marker not in contents:
+        raise ValueError(f"Sitemap has no closing urlset: {sitemap}")
+    sitemap.write_text(contents.replace(marker, f"  <url><loc>{html.escape(canonical_url)}</loc></url>\n{marker}", 1))
+
+
+def publish_site_episode(
+    repository: Path,
+    quiz_catalog: Path,
+    feed: Path,
+    transcript_directory: Path,
+    sitemap: Path,
+    topic: dict[str, object],
+    transcript: str,
+    quiz: dict[str, object],
+    stamp: str,
+    audio: Path,
+    cover_art: Path,
+    site_url: str = SITE_URL,
+) -> None:
+    repository = repository.resolve()
+    files = (quiz_catalog, feed, transcript_directory, sitemap)
+    if any(not path.resolve().is_relative_to(repository) for path in files):
+        raise ValueError("Site publishing paths must be inside the site repository.")
+    archive = transcript_directory / "index.html"
+    page = transcript_directory / f"{stamp}.html"
+    if not archive.is_file() or not sitemap.is_file() or not feed.is_file():
+        raise FileNotFoundError("Site repository is missing a required publishing file.")
+    if not cover_art.is_file():
+        raise FileNotFoundError(f"Cannot publish without cover art: {cover_art}")
+    ensure_clean_repository(repository)
+    duration = podcast_duration(audio)
+    upload_to_r2(audio, r2_object_key(f"episodes/{audio.name}"), "audio/mpeg")
+    upload_to_r2(cover_art, r2_object_key(f"artwork/{cover_art.name}"), "image/png")
+
+    quiz_link = quiz_url(QUIZ_PAGE_URL, str(topic["title"]))
+    quiz["transcriptUrl"] = transcript_url(site_url, stamp)
+    update_quiz_catalog(quiz_catalog, quiz)
+    page.write_text(render_transcript_page(topic, transcript, stamp, site_url, quiz_link))
+    update_transcript_archive(archive, topic, stamp, quiz_link)
+    update_rss_feed(feed, topic, stamp, audio, duration, site_url)
+    update_sitemap(sitemap, transcript_url(site_url, stamp))
+    publish_repository_files(
+        repository,
+        [quiz_catalog, feed, page, archive, sitemap],
+        f"Publish Science Brief episode: {topic['title']}",
+    )
+
+
+def publish_podcast_episode(
+    repository: Path,
+    feed: Path,
+    topic: dict[str, object],
+    stamp: str,
+    audio: Path,
+    cover_art: Path,
+) -> None:
+    repository = repository.resolve()
+    feed = feed.resolve()
+    try:
+        feed_path = feed.relative_to(repository)
+    except ValueError as error:
+        raise ValueError("RSS feed must be inside the podcast repository.") from error
+    if not cover_art.is_file():
+        raise FileNotFoundError(f"Cannot publish without cover art: {cover_art}")
+    if rss_feed_has_episode(feed, stamp):
+        return
+    duration = podcast_duration(audio)
+    upload_to_r2(audio, r2_object_key(f"episodes/{audio.name}"), "audio/mpeg")
+    upload_to_r2(cover_art, r2_object_key(f"artwork/{cover_art.name}"), "image/png")
+    if update_rss_feed(feed, topic, stamp, audio, duration):
+        publish_repository_file(repository, feed, f"Publish podcast episode: {topic['title']}")
 
 
 def remove_production_cues(transcript: str) -> str:
@@ -136,15 +1031,53 @@ def remove_production_cues(transcript: str) -> str:
     ).strip()
 
 
-def tts_input(transcript: str, music: Path) -> str:
-    if not music.is_file():
-        raise FileNotFoundError(f"Buffer music file does not exist: {music}")
+def speaker_segments(transcript: str) -> list[tuple[str, str]]:
+    pattern = re.compile(rf"(?mi)^\s*({HOST_SPEAKER}|{COUNTERPOINT_SPEAKER})\s*:\s*")
+    matches = list(pattern.finditer(transcript))
+    if not matches:
+        return [(HOST_SPEAKER, transcript.strip())] if transcript.strip() else []
+    segments = []
+    for index, match in enumerate(matches):
+        text = transcript[match.end():matches[index + 1].start() if index + 1 < len(matches) else None].strip()
+        if text:
+            segments.append((match.group(1).upper(), text))
+    return segments
 
-    return f"""Read this as the warm, engaging, and clear single host of {PODCAST_NAME}.
-This episode uses the production buffer-music track {music.name} under the opening and as the
-final outro. Do not describe it, read it aloud, or add music cues to the narration.
 
-{transcript}"""
+def tts_input(transcript: str, speaker: str = HOST_SPEAKER) -> str:
+    return transcript.strip()
+
+
+def reference_narration(sources: list[dict[str, str]]) -> str:
+    references = [
+        f"{source['title']} from {source['source']}"
+        for source in sources
+        if source.get("title") and source.get("source")
+    ]
+    if not references:
+        return "For references, please see the episode show notes."
+    return f"For references, please see the episode show notes: {'; '.join(references)}."
+
+
+def closing_segments(episode: dict[str, object]) -> list[tuple[str, str]]:
+    sources = [
+        source for source in episode.get("sources", [])
+        if isinstance(source, dict)
+    ]
+    host_takeaway = str(episode.get("host_takeaway", "")).strip()
+    counterpoint_takeaway = str(episode.get("counterpoint_takeaway", "")).strip()
+    if not host_takeaway or not counterpoint_takeaway:
+        raise ValueError("Episode closing requires both a host and counterpoint takeaway.")
+    return [
+        (HOST_SPEAKER, reference_narration(sources)),
+        (HOST_SPEAKER, f"My strongest takeaway: {host_takeaway}"),
+        (COUNTERPOINT_SPEAKER, f"My strongest qualification: {counterpoint_takeaway}"),
+        (
+            HOST_SPEAKER,
+            "Test your understanding with the corresponding quiz at "
+            "jfunk42.com/podcast-quizzes/. Thanks for listening to jFunk42 Science Brief.",
+        ),
+    ]
 
 
 def transcript_chunks(transcript: str, maximum_characters: int = 3_000) -> list[str]:
@@ -158,82 +1091,355 @@ def transcript_chunks(transcript: str, maximum_characters: int = 3_000) -> list[
             chunks.append(remaining)
             break
 
-        split_at = max(
-            remaining.rfind("\n", 0, maximum_characters + 1),
-            remaining.rfind(" ", 0, maximum_characters + 1),
-        )
-        if split_at <= 0:
-            split_at = maximum_characters
+        sentence_break = re.search(r"(?<=[.!?])(?:\s+|$)", remaining[maximum_characters:])
+        if sentence_break:
+            split_at = maximum_characters + sentence_break.end()
+        else:
+            split_at = max(
+                remaining.rfind("\n", 0, maximum_characters + 1),
+                remaining.rfind(" ", 0, maximum_characters + 1),
+                maximum_characters,
+            )
 
         chunks.append(remaining[:split_at].strip())
         remaining = remaining[split_at:].lstrip()
     return chunks
 
 
-def write_wav(api_key: str, transcript: str, destination: Path, music: Path) -> None:
-    with wave.open(str(destination), "wb") as output:
-        output.setnchannels(1)
-        output.setsampwidth(2)
-        output.setframerate(24000)
-        for index, chunk in enumerate(transcript_chunks(transcript), start=1):
-            print(f"Synthesizing audio segment {index}...")
+def synthesize_pcm(api_key: str, transcript: str, speaker: str = HOST_SPEAKER) -> bytes:
+    for attempt in range(1, TTS_GENERATION_ATTEMPTS + 1):
+        print(
+            f"Synthesizing audio segment"
+            f"{f' (attempt {attempt}/{TTS_GENERATION_ATTEMPTS})' if attempt > 1 else ''}..."
+        )
+        try:
             response = gemini_interaction(
                 api_key,
                 "gemini-3.1-flash-tts-preview",
                 {
-                    "input": tts_input(chunk, music),
+                    "input": tts_input(transcript, speaker),
                     "response_format": {"type": "audio"},
-                    "generation_config": {"speech_config": [{"voice": "Kore"}]},
+                    "generation_config": {
+                        "speech_config": [{
+                            "voice": COUNTERPOINT_TTS_VOICE if speaker == COUNTERPOINT_SPEAKER else TTS_VOICE
+                        }]
+                    },
                 },
-                timeout=300,
+                timeout=TTS_TIMEOUT_SECONDS,
             )
-            output.writeframes(base64.b64decode(interaction_audio(response)))
+            audio = interaction_audio(response)
+        except RuntimeError as error:
+            if (
+                "HTTP 400 from https://generativelanguage.googleapis.com/v1beta/interactions"
+                not in str(error)
+                or attempt == TTS_GENERATION_ATTEMPTS
+            ):
+                raise
+            time.sleep(attempt)
+            continue
+        except ValueError as error:
+            if str(error) != "Gemini response did not contain audio." or attempt == TTS_GENERATION_ATTEMPTS:
+                raise
+            time.sleep(attempt)
+            continue
+        break
+    return base64.b64decode(audio)
 
 
-def write_show_notes(topic: dict[str, str], destination: Path) -> None:
-    source = f"- [{topic['url']}]({topic['url']})" if topic["url"] else (
-        "The original source URL was not retained for this first test episode."
+def write_pcm_wav(pcm: bytes, destination: Path) -> None:
+    with wave.open(str(destination), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(24000)
+        output.writeframes(pcm)
+
+
+def write_wav(api_key: str, transcript: str, destination: Path, music: Path) -> None:
+    if not music.is_file():
+        raise FileNotFoundError(f"Buffer music file does not exist: {music}")
+
+    with wave.open(str(destination), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(24000)
+        for speaker, narration in speaker_segments(transcript):
+            for chunk in transcript_chunks(narration, maximum_characters=TTS_MAXIMUM_CHARACTERS):
+                output.writeframes(synthesize_pcm(api_key, chunk, speaker))
+
+
+def write_closing_wav(api_key: str, episode: dict[str, object], destination: Path, music: Path) -> None:
+    if not music.is_file():
+        raise FileNotFoundError(f"Buffer music file does not exist: {music}")
+    with wave.open(str(destination), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(24000)
+        for speaker, narration in closing_segments(episode):
+            for chunk in transcript_chunks(narration, maximum_characters=TTS_MAXIMUM_CHARACTERS):
+                output.writeframes(synthesize_pcm(api_key, chunk, speaker))
+
+
+def crossfade_pcm_segments(segments: list[bytes], *, sample_rate: int) -> bytes:
+    if not segments:
+        return b""
+    overlap_samples = round(CHUNK_CROSSFADE_SECONDS * sample_rate)
+    combined = segments[0]
+    for segment in segments[1:]:
+        overlap_bytes = min(overlap_samples * 2, len(combined), len(segment))
+        overlap_bytes -= overlap_bytes % 2
+        if not overlap_bytes:
+            combined += segment
+            continue
+        previous = memoryview(combined[-overlap_bytes:]).cast("h")
+        current = memoryview(segment[:overlap_bytes]).cast("h")
+        count = len(previous)
+        crossfade = bytearray(overlap_bytes)
+        mixed = memoryview(crossfade).cast("h")
+        for index, (left, right) in enumerate(zip(previous, current)):
+            progress = (index + 1) / (count + 1)
+            mixed[index] = round(left * (1 - progress) + right * progress)
+        combined = combined[:-overlap_bytes] + crossfade + segment[overlap_bytes:]
+    return combined
+
+
+def normalize_wav(destination: Path) -> None:
+    normalized = destination.with_suffix(".normalized.wav")
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-i", str(destination),
+            "-af", LOUDNESS_FILTER,
+            "-ar", "24000", "-ac", "1",
+            str(normalized),
+        ],
+        check=True,
+    )
+    normalized.replace(destination)
+
+
+def write_show_notes(
+    episode: dict[str, object], destination: Path, transcript: str, quiz_link: str | None = None
+) -> None:
+    sources = episode.get("sources", [])
+    concepts = episode.get("concepts", [])
+    glossary = episode.get("glossary", [])
+    description = str(episode.get("description", "")).strip()
+    trend_terms = [term for term in episode.get("trend_terms", []) if isinstance(term, str)]
+    source_lines = [
+        f'<li><a href="{html.escape(source["url"], quote=True)}">'
+        f"{html.escape(source['title'])}</a></li>"
+        for source in sources
+        if isinstance(source, dict) and source.get("title") and source.get("url")
+    ]
+    concept_lines = [f"<li>{html.escape(concept)}</li>" for concept in concepts if isinstance(concept, str)]
+    if not concept_lines:
+        concept_lines = [f"<li>{html.escape(summary)}</li>" for summary in summarize_concepts(transcript)]
+    glossary_lines = [
+        f"<li><strong>{html.escape(entry['term'])}</strong>: {html.escape(entry['definition'])}</li>"
+        for entry in glossary
+        if isinstance(entry, dict) and isinstance(entry.get("term"), str) and isinstance(entry.get("definition"), str)
+    ]
+    if not glossary_lines:
+        glossary_lines = [
+            f"<li><strong>{html.escape(term)}</strong>: {html.escape(definition)}</li>"
+            for term, definition in glossary_for_transcript(transcript)
+        ]
+    concepts_html = "\n".join(concept_lines)
+    glossary_html = "\n".join(glossary_lines) or "<li>No specialist terms were identified.</li>"
+    sources_html = "\n".join(source_lines) or "<li>The original source URL was not retained for this first test episode.</li>"
+    description_html = (
+        f"<section><h2>Episode description</h2><p>{html.escape(description)}</p></section>"
+        if description else ""
+    )
+    trends_html = (
+        "<section><h2>Related current-search terms</h2><ul>"
+        + "".join(f"<li>{html.escape(term)}</li>" for term in trend_terms)
+        + "</ul></section>"
+        if trend_terms else ""
+    )
+    quiz_html = (
+        f'<section><h2>Test your knowledge</h2><p><a href="{html.escape(quiz_link, quote=True)}">'
+        "Take the episode quiz</a>.</p></section>"
+        if quiz_link else ""
     )
     destination.write_text(
-        f"""# {topic["title"]}
-
-## Source
-
-{source}
-
-## About this episode
-
-This episode is an AI-generated summary of a recent science discovery. Read the linked source
-articles and related scientific work to become fully informed.
+        f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{html.escape(str(episode["title"]))} | {PODCAST_NAME}</title>
+</head>
+<body>
+  <main>
+    <h1>{html.escape(str(episode["title"]))}</h1>
+    {description_html}
+    {trends_html}
+    <section>
+      <h2>Concepts in this episode</h2>
+      <ul>
+        {concepts_html}
+      </ul>
+    </section>
+    <section>
+      <h2>Glossary</h2>
+      <ul>
+        {glossary_html}
+      </ul>
+    </section>
+    <section>
+      <h2>Sources</h2>
+      <ul>
+        {sources_html}
+      </ul>
+    </section>
+    {quiz_html}
+    <section>
+      <h2>About this episode</h2>
+      <p>This episode is an AI-generated synthesis of the linked sources. Read the original
+      reporting and related scientific work to become fully informed.</p>
+    </section>
+  </main>
+</body>
+</html>
 """
     )
 
 
-def append_topic_log(topic: dict[str, str], created_at: str, destination: Path) -> None:
+def summarize_concepts(transcript: str, maximum_sentences: int = 3) -> list[str]:
+    narration = re.sub(r"(?m)^\*{0,2}[A-Z][A-Z .'-]{1,40}:\*{0,2}\s*", "", transcript)
+    narration = remove_production_cues(narration).replace("---", " ")
+    sentences = [
+        sentence.strip()
+        for sentence in re.split(r"(?<=[.!?])\s+", narration.replace("\n", " ").strip())
+        if len(sentence.strip()) >= 60
+    ]
+    keywords = (
+        "analysis", "astronom", "challenge", "confirm", "data", "detect", "discovery",
+        "evidence", "experiment", "found", "impact", "measure", "model", "observe",
+        "planet", "research", "scientist", "survey", "theory", "uncertainty",
+    )
+    introductions = ("welcome", "podcast", "i’m ", "i am ", "today we", "let's ")
+
+    def score(sentence: str) -> int:
+        normalized = sentence.casefold()
+        return (
+            sum(keyword in normalized for keyword in keywords) * 10
+            - sum(phrase in normalized for phrase in introductions) * 25
+            - (10 if normalized.startswith(("right.", "exactly.", "well,")) else 0)
+        )
+
+    ranked = sorted(enumerate(sentences), key=lambda item: (-score(item[1]), item[0]))
+    selected = sorted(index for index, _ in ranked[:maximum_sentences])
+    return [sentences[index] for index in selected]
+
+
+def glossary_for_transcript(transcript: str, maximum_terms: int = 5) -> list[tuple[str, str]]:
+    normalized = transcript.casefold()
+    return [
+        (term.title(), definition)
+        for term, definition in GLOSSARY_TERMS.items()
+        if term in normalized
+    ][:maximum_terms]
+
+
+def append_topic_log(topic: dict[str, object], created_at: str, destination: Path) -> None:
     if not destination.exists():
         destination.write_text("# Used podcast topics\n\n")
     with destination.open("a") as topic_log:
-        source = f" ([source]({topic['url']}))" if topic["url"] else ""
-        topic_log.write(f"- {created_at}: {topic['title']}{source}\n")
+        sources = topic.get("sources", [])
+        source_links = "".join(
+            f" ([source]({source['url']}))"
+            for source in sources
+            if isinstance(source, dict) and source.get("url")
+        )
+        topic_log.write(f"- {created_at}: {topic['title']}{source_links}\n")
 
 
-def mix_episode(music: Path, introduction: Path, narration: Path, destination: Path) -> None:
+def links_in_show_notes(path: Path) -> list[dict[str, str]]:
+    if not path.is_file():
+        return []
+    contents = path.read_text()
+    source_section = re.search(
+        r"<h2>Sources</h2>\s*<ul>(.*?)</ul>",
+        contents,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    links = re.findall(
+        r'<a\s+href="([^"]+)">([^<]+)</a>',
+        source_section.group(1) if source_section else contents,
+        flags=re.IGNORECASE,
+    )
+    if links:
+        return [
+            {"title": html.unescape(title), "url": html.unescape(url)}
+            for url, title in links
+            if url.startswith(("http://", "https://"))
+        ]
+    return [
+        {"title": title, "url": url}
+        for title, url in re.findall(r"\[([^\]]+)\]\(([^)]+)\)", contents)
+        if url.startswith(("http://", "https://"))
+    ]
+
+
+def refresh_show_notes(output_dir: Path, history: sqlite3.Connection) -> list[Path]:
+    refreshed = []
+    for transcript_path in sorted(output_dir.glob("*.txt")):
+        stamp = transcript_path.stem
+        old_notes = output_dir / f"{stamp}-show-notes.md"
+        existing_notes = output_dir / f"{stamp}-show-notes.html"
+        source_notes = existing_notes if existing_notes.exists() else old_notes
+        contents = source_notes.read_text() if source_notes.exists() else ""
+        title_match = re.search(r"<h1>([^<]+)</h1>", contents, flags=re.IGNORECASE)
+        title = html.unescape(title_match.group(1)).strip() if title_match else (
+            contents.splitlines()[0].removeprefix("# ").strip() if contents else stamp
+        )
+        source_rows = history.execute(
+            "SELECT title, url FROM topics WHERE created_at = ? AND title = ?",
+            (stamp, title),
+        ).fetchall()
+        sources = links_in_show_notes(source_notes) or [
+            {"title": source_title, "url": url} for source_title, url in source_rows if url.startswith("http")
+        ]
+        episode = {"title": title, "sources": sources, "concepts": [], "glossary": []}
+        write_show_notes(episode, existing_notes, transcript_path.read_text())
+        refreshed.append(existing_notes)
+    return refreshed
+
+
+def mix_episode(
+    intro_music: Path,
+    outro_music: Path,
+    introduction: Path,
+    narration: Path,
+    references: Path,
+    destination: Path,
+) -> None:
     command = [
-        "ffmpeg", "-y", "-stream_loop", "-1", "-i", str(music), "-i", str(introduction),
-        "-i", str(narration), "-filter_complex",
-        "[0:a]aformat=sample_rates=24000:channel_layouts=mono,asplit=2[intro_source][outro_source];"
-        "[intro_source]atrim=duration=30,volume=0.18,afade=t=out:st=27:d=3[intro_music];"
+        "ffmpeg", "-y", "-stream_loop", "-1", "-i", str(intro_music), "-i", str(introduction),
+        "-i", str(narration), "-i", str(references), "-i", str(outro_music), "-filter_complex",
+        "[0:a]aformat=sample_rates=24000:channel_layouts=mono,atrim=duration=30,volume=0.18,"
+        "afade=t=out:st=27:d=3[intro_music];"
         "[1:a]aformat=sample_rates=24000:channel_layouts=mono,atrim=duration=30,apad=whole_dur=30[intro_voice];"
         "[intro_music][intro_voice]amix=inputs=2:duration=first[intro];"
-        "[outro_source]atrim=duration=15,volume=0.18,afade=t=out:st=12:d=3[outro];"
         "[2:a]aformat=sample_rates=24000:channel_layouts=mono[narration];"
+        "[3:a]aformat=sample_rates=24000:channel_layouts=mono[reference_voice];"
+        "[4:a]aformat=sample_rates=24000:channel_layouts=mono,volume=0.18[outro_music];"
+        "[outro_music][reference_voice]amix=inputs=2:duration=longest[outro];"
         "[intro][narration][outro]concat=n=3:v=0:a=1[a]",
         "-map", "[a]", str(destination),
     ]
     subprocess.run(command, check=True)
 
 
-def send_episode_email(recipient: str, transcript: Path, show_notes: Path, audio: Path) -> None:
+def send_episode_email(
+    recipient: str,
+    transcript: Path,
+    show_notes: Path,
+    audio: Path,
+    cover_art: Path | None = None,
+    usage_report: str | None = None,
+) -> None:
     host = os.environ.get("SMTP_HOST")
     username = os.environ.get("SMTP_USERNAME")
     password = os.environ.get("SMTP_PASSWORD")
@@ -243,7 +1449,7 @@ def send_episode_email(recipient: str, transcript: Path, show_notes: Path, audio
             "Set SMTP_HOST, SMTP_USERNAME, SMTP_PASSWORD, and optionally EMAIL_FROM to send email."
         )
 
-    attachments = (show_notes, transcript, audio)
+    attachments = (show_notes, transcript, audio) + ((cover_art,) if cover_art else ())
     missing = [str(path) for path in attachments if not path.is_file()]
     if missing:
         raise SystemExit(f"Cannot email missing episode files: {', '.join(missing)}")
@@ -254,13 +1460,17 @@ def send_episode_email(recipient: str, transcript: Path, show_notes: Path, audio
     message["To"] = recipient
     message.set_content(
         "Attached are the episode summary notes, transcript, and audio file for the latest "
-        f"{PODCAST_NAME} episode."
+        f"{PODCAST_NAME} episode.\n\n{usage_report or 'Usage details were not collected for this existing episode.'}"
     )
     for attachment in attachments:
         if attachment.suffix == ".mp3":
             maintype, subtype = "audio", "mpeg"
         elif attachment.suffix == ".wav":
             maintype, subtype = "audio", "wav"
+        elif attachment.suffix == ".html":
+            maintype, subtype = "text", "html"
+        elif attachment.suffix == ".png":
+            maintype, subtype = "image", "png"
         else:
             maintype, subtype = "text", "plain"
         message.add_attachment(
@@ -278,33 +1488,77 @@ def send_episode_email(recipient: str, transcript: Path, show_notes: Path, audio
 
 
 def main() -> None:
+    global active_gemini_usage
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="List eligible discoveries without Gemini.")
     parser.add_argument("--data-dir", type=Path, default=Path("data"))
     parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument("--music", type=Path, default=Path.home() / "Downloads/Street_Corner_Science.mp3")
+    parser.add_argument(
+        "--outro-music",
+        type=Path,
+        help="Optional full-length audio track to play after the narration.",
+    )
     parser.add_argument("--email-to", help="Email the episode summary, transcript, and MP3 to this address.")
+    parser.add_argument("--quiz-data", type=Path, help="JSON catalog to update with the generated quiz.")
+    parser.add_argument("--quiz-repository", type=Path, help="Repository containing --quiz-data to commit and push.")
+    parser.add_argument("--podcast-feed", type=Path, help="RSS feed to update and publish for this episode.")
+    parser.add_argument("--podcast-repository", type=Path, help="Repository containing --podcast-feed to commit and push.")
+    parser.add_argument(
+        "--site-repository",
+        type=Path,
+        help="jfunk42.com repository; publishes the quiz, transcript, RSS item, and sitemap in one commit.",
+    )
+    parser.add_argument(
+        "--site-url",
+        default=SITE_URL,
+        help="Public jfunk42.com base URL for transcript canonical URLs.",
+    )
+    parser.add_argument(
+        "--cover-art",
+        action="store_true",
+        help="Generate a square PNG cover image based on the current episode.",
+    )
+    parser.add_argument(
+        "--quiz-url-base",
+        default=QUIZ_PAGE_URL,
+        help="Public base URL for generated quiz links.",
+    )
     parser.add_argument(
         "--send-existing",
-        metavar="DATE",
-        help="Email an existing YYYY-MM-DD episode instead of generating a new one.",
+        metavar="EPISODE",
+        help="Email an existing YYYY-MM-DD-HH episode instead of generating a new one.",
+    )
+    parser.add_argument(
+        "--refresh-show-notes",
+        action="store_true",
+        help="Regenerate concept summaries in show notes for every saved transcript.",
     )
     args = parser.parse_args()
     if args.send_existing:
         if not args.email_to:
             raise SystemExit("--send-existing requires --email-to.")
         stamp = args.send_existing
+        show_notes = args.output_dir / f"{stamp}-show-notes.html"
+        if not show_notes.exists():
+            show_notes = args.output_dir / f"{stamp}-show-notes.md"
+        cover_art = args.output_dir / f"{stamp}-cover.png"
         send_episode_email(
             args.email_to,
             args.output_dir / f"{stamp}.txt",
-            args.output_dir / f"{stamp}-show-notes.md",
+            show_notes,
             args.output_dir / f"{stamp}.mp3",
+            cover_art if cover_art.exists() else None,
         )
         print(f"Emailed {stamp} episode to {args.email_to}")
         return
     args.data_dir.mkdir(parents=True, exist_ok=True)
     history = sqlite3.connect(args.data_dir / "history.sqlite3")
     history.execute("CREATE TABLE IF NOT EXISTS topics (url TEXT PRIMARY KEY, title TEXT, created_at TEXT)")
+    if args.refresh_show_notes:
+        for show_notes in refresh_show_notes(args.output_dir, history):
+            print(show_notes.read_text())
+        return
     candidates = recent_candidates(history)
     if not candidates:
         raise SystemExit("No new science discoveries found.")
@@ -314,30 +1568,98 @@ def main() -> None:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise SystemExit("Set GEMINI_API_KEY or run with --dry-run.")
-    topic, transcript = write_script(api_key, candidates)
+    if bool(args.quiz_data) != bool(args.quiz_repository):
+        raise SystemExit("--quiz-data and --quiz-repository must be used together.")
+    if bool(args.podcast_feed) != bool(args.podcast_repository):
+        raise SystemExit("--podcast-feed and --podcast-repository must be used together.")
+    if args.site_repository:
+        repository = args.site_repository.resolve()
+        args.quiz_data = args.quiz_data or repository / "podcast-quizzes/data/quizzes.json"
+        args.quiz_repository = repository
+        args.podcast_feed = args.podcast_feed or repository / "podcasts/science-brief/rss.xml"
+        args.podcast_repository = repository
+    site_publish = bool(args.quiz_data and args.podcast_feed) and (
+        args.quiz_repository.resolve() == args.podcast_repository.resolve()
+    )
+    if args.site_repository and not site_publish:
+        raise SystemExit("--site-repository requires its quiz catalog and RSS feed.")
+    active_gemini_usage = GeminiUsage()
+    trend_terms = relevant_trend_terms(candidates, recent_google_trends())
+    topic, transcript = write_script(api_key, candidates, trend_terms)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    stamp = dt.date.today().isoformat()
+    stamp = episode_stamp()
     (args.output_dir / f"{stamp}.txt").write_text(transcript)
+    cover_art = args.output_dir / f"{stamp}-cover.png" if args.cover_art else None
+    if cover_art:
+        write_episode_art(api_key, topic, cover_art)
     narration = args.output_dir / f"{stamp}-narration.wav"
     introduction = args.output_dir / f"{stamp}-intro.wav"
+    references = args.output_dir / f"{stamp}-references.wav"
     write_wav(api_key, INTRODUCTION, introduction, args.music)
     write_wav(api_key, transcript, narration, args.music)
-    mix_episode(args.music, introduction, narration, args.output_dir / f"{stamp}.wav")
-    write_show_notes(topic, args.output_dir / f"{stamp}-show-notes.md")
-    history.execute("INSERT INTO topics VALUES (?, ?, ?)", (topic["url"], topic["title"], stamp))
-    history.commit()
-    append_topic_log(topic, stamp, args.data_dir / "topics.md")
-    if args.email_to:
-        mp3 = args.output_dir / f"{stamp}.mp3"
+    write_closing_wav(api_key, topic, references, args.music)
+    mix_episode(
+        args.music,
+        args.outro_music or args.music,
+        introduction,
+        narration,
+        references,
+        args.output_dir / f"{stamp}.wav",
+    )
+    quiz_link = None
+    if args.quiz_data:
+        quiz = write_quiz(api_key, topic, transcript, stamp[:10])
+        quiz_link = quiz_url(args.quiz_url_base, str(topic["title"]))
+        if not site_publish:
+            update_quiz_catalog(args.quiz_data, quiz)
+            publish_quiz_catalog(args.quiz_repository, args.quiz_data, str(topic["title"]))
+    write_show_notes(topic, args.output_dir / f"{stamp}-show-notes.html", transcript, quiz_link)
+    mp3 = args.output_dir / f"{stamp}.mp3"
+    if args.email_to or args.podcast_feed:
         subprocess.run(
             ["ffmpeg", "-y", "-i", str(args.output_dir / f"{stamp}.wav"), "-codec:a", "libmp3lame", "-q:a", "2", str(mp3)],
             check=True,
         )
+    if args.podcast_feed:
+        if cover_art is None:
+            raise SystemExit("--podcast-feed requires --cover-art.")
+        if site_publish:
+            repository = args.podcast_repository.resolve()
+            publish_site_episode(
+                repository,
+                args.quiz_data,
+                args.podcast_feed,
+                repository / "podcasts/science-brief/transcripts",
+                repository / "sitemap.xml",
+                topic,
+                transcript,
+                quiz,
+                stamp,
+                mp3,
+                cover_art,
+                args.site_url,
+            )
+        else:
+            publish_podcast_episode(
+                args.podcast_repository,
+                args.podcast_feed,
+                topic,
+                stamp,
+                mp3,
+                cover_art,
+            )
+    for source in topic["sources"]:
+        history.execute("INSERT INTO topics VALUES (?, ?, ?)", (source["url"], source["title"], stamp))
+    history.commit()
+    append_topic_log(topic, stamp, args.data_dir / "topics.md")
+    if args.email_to:
         send_episode_email(
             args.email_to,
             args.output_dir / f"{stamp}.txt",
-            args.output_dir / f"{stamp}-show-notes.md",
+            args.output_dir / f"{stamp}-show-notes.html",
             mp3,
+            cover_art,
+            active_gemini_usage.email_report(),
         )
     print(f"Created {args.output_dir / f'{stamp}.wav'} for {topic['title']}")
 
