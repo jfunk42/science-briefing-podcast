@@ -51,13 +51,13 @@ export EMAIL_FROM="$SMTP_USERNAME"
 To send a new episode after it is generated:
 
 ```bash
-science-briefing --email-to james.c.funk@gmail.com
+science-briefing --email-to jfunk42app@gmail.com
 ```
 
 To send the current saved episode without generating it again:
 
 ```bash
-science-briefing --send-existing 2026-09-17-14 --email-to james.c.funk@gmail.com
+science-briefing --send-existing 2026-09-17-14 --email-to jfunk42app@gmail.com
 ```
 
 New episodes use a 24-hour filename stamp (`YYYY-MM-DD-HH`), so multiple episodes generated on
