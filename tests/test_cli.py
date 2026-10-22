@@ -799,9 +799,9 @@ def test_send_episode_email_attaches_episode_files(tmp_path, monkeypatch):
     monkeypatch.setenv("SMTP_PASSWORD", "app-password")
     monkeypatch.setattr("science_briefing_podcast.cli.smtplib.SMTP", FakeSmtp)
 
-    send_episode_email("james.c.funk@gmail.com", transcript, notes, audio, cover_art)
+    send_episode_email("jfunk42app@gmail.com", transcript, notes, audio, cover_art)
 
-    assert FakeSmtp.sent_message["To"] == "james.c.funk@gmail.com"
+    assert FakeSmtp.sent_message["To"] == "jfunk42app@gmail.com"
     assert FakeSmtp.sent_message["Subject"].startswith("jFunk42 Science Brief:")
     attachments = list(FakeSmtp.sent_message.iter_attachments())
     assert len(attachments) == 4
