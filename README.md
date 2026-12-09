@@ -74,7 +74,10 @@ escaped full-transcript page and archive entry, an RSS transcript link, and the 
 paths are committed and pushed together in one atomic site commit before the success email.
 After the push, it submits `https://jfunk42.com/sitemap.xml` to the configured Google Search
 Console property. Publishing refuses to run when the required Search Console credential is missing.
-Publishing refuses to run when the site repository has uncommitted changes. Publishing uses
+Publishing refuses to run when the site repository has uncommitted changes. It performs
+an ordinary merge of the latest remote `main` before pushing, preserving other website updates;
+merge conflicts stop publishing rather than overwriting either version. Retrying publication with
+unchanged episode files still pushes any pending local episode commits. Publishing uses
 `~/.config/github/git-credential-helper.sh`; the helper reads the token from
 `~/.config/github/token`, neither of which is stored in this repository. If any generation or
 publishing step fails, it emails the error details instead. A Gemini HTTP 402 failure additionally

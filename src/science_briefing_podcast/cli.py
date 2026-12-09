@@ -32,7 +32,12 @@ from google.oauth2.service_account import Credentials
 
 FEEDS = (
     ("NASA", "https://www.nasa.gov/rss/dyn/breaking_news.rss"),
-    ("ScienceDaily", "https://www.sciencedaily.com/rss/top/science.xml"),
+    ("Phys.org", "https://phys.org/rss-feed/"),
+    ("ScienceDaily", "https://www.sciencedaily.com/rss/all.xml"),
+    ("Space.com", "https://www.space.com/feeds/all"),
+    ("Quanta Magazine", "https://api.quantamagazine.org/feed/"),
+    ("Nature", "https://www.nature.com/nature.rss"),
+    ("Science", "https://www.science.org/action/showFeed?type=etoc&feed=rss&jc=science"),
 )
 GOOGLE_TRENDS_RSS = "https://trends.google.com/trending/rss?geo=US"
 WORDS_FOR_TWENTY_MINUTES = 2_600
@@ -53,7 +58,7 @@ SEARCH_CONSOLE_CREDENTIALS = Path.home() / ".config/jfunk42/google-search-consol
 SEARCH_CONSOLE_PROPERTY = "sc-domain:jfunk42.com"
 SEARCH_CONSOLE_SCOPE = "https://www.googleapis.com/auth/webmasters"
 R2_REGION = "auto"
-LOUDNESS_FILTER = "dynaudnorm=f=100:g=31:p=0.95:m=100,loudnorm=I=-16:LRA=7:TP=-1.5"
+LOUDNESS_FILTER = "loudnorm=I=-16:LRA=7:TP=-1.5"
 GLOSSARY_TERMS = {
     "core accretion": "A planet-formation model in which a solid core gradually gathers gas and dust.",
     "dark matter": "Unseen matter inferred from its gravitational effects on stars, galaxies, and light.",
@@ -179,25 +184,52 @@ def fetch(
         raise RuntimeError(f"HTTP {error.code} from {url}: {detail}") from error
 
 
+def parse_feed_xml(feed_name: str, url: str, response: bytes) -> ET.Element:
+    try:
+        return ET.fromstring(response)
+    except ET.ParseError as error:
+        lines = response.decode("utf-8", errors="replace").splitlines()
+        line = lines[error.position[0] - 1] if error.position[0] <= len(lines) else ""
+        excerpt_start = max(0, error.position[1] - 120)
+        excerpt = line[excerpt_start:error.position[1] + 120]
+        raise RuntimeError(
+            f"Invalid XML from {feed_name} feed at {url}: {error}; "
+            f"received {len(response)} bytes; failing-line excerpt: {excerpt!r}"
+        ) from error
+
+
 def recent_candidates(history: sqlite3.Connection) -> list[dict[str, str]]:
     seen_urls = {row[0] for row in history.execute("SELECT url FROM topics")}
     seen_titles = {row[0].casefold() for row in history.execute("SELECT title FROM topics")}
     candidates = []
+    feed_errors: list[RuntimeError] = []
+    parsed_feed_count = 0
     for source, url in FEEDS:
-        root = ET.fromstring(fetch(url))
-        for item in root.findall(".//item"):
-            title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
-            description = (item.findtext("description") or "").strip()
+        try:
+            root = parse_feed_xml(source, url, fetch(url))
+        except RuntimeError as error:
+            feed_errors.append(error)
+            continue
+        parsed_feed_count += 1
+        for item in (element for element in root.iter() if element.tag.rsplit("}", 1)[-1] == "item"):
+            fields = {
+                child.tag.rsplit("}", 1)[-1]: (child.text or "").strip()
+                for child in item
+            }
+            title = fields.get("title", "")
+            link = fields.get("link", "")
+            description = fields.get("description", "")
             if title and link and link not in seen_urls and title.casefold() not in seen_titles:
                 candidates.append(
                     {"source": source, "title": title, "url": link, "description": description}
                 )
+    if not parsed_feed_count and feed_errors:
+        raise feed_errors[0]
     return candidates
 
 
 def recent_google_trends() -> list[str]:
-    root = ET.fromstring(fetch(GOOGLE_TRENDS_RSS))
+    root = parse_feed_xml("Google Trends", GOOGLE_TRENDS_RSS, fetch(GOOGLE_TRENDS_RSS))
     return [
         title
         for item in root.findall(".//item")
@@ -686,12 +718,24 @@ def publish_repository_files(repository: Path, files: list[Path], message: str) 
         ["git", "-C", str(repository), "diff", "--cached", "--quiet", "--", *paths],
         check=False,
     )
-    if staged.returncode == 0:
-        return
-    if staged.returncode != 1:
+    if staged.returncode not in (0, 1):
         raise RuntimeError("Unable to inspect staged publish changes.")
+    if staged.returncode == 1:
+        subprocess.run(
+            ["git", "-C", str(repository), "commit", "--only", "-m", message, "--", *paths],
+            check=True,
+        )
+    ensure_clean_repository(repository)
     subprocess.run(
-        ["git", "-C", str(repository), "commit", "--only", "-m", message, "--", *paths],
+        ["git", "-C", str(repository), "-c", f"credential.helper=!{helper}", "fetch", "origin", "main"],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git", "-C", str(repository), "merge", "origin/main",
+            "-m", "Merge remote website updates before podcast publishing",
+            "-m", "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+        ],
         check=True,
     )
     subprocess.run(
@@ -1102,7 +1146,9 @@ def closing_segments(episode: dict[str, object]) -> list[tuple[str, str]]:
         (
             HOST_SPEAKER,
             "Test your understanding with the corresponding quiz at "
-            "jfunk42.com/podcast-quizzes/. Thanks for listening to jFunk42 Science Brief.",
+            "jfunk42.com/podcast-quizzes/. Become a member at patreon.com/jFunk42 to support "
+            "the show, suggest fixes and improvements, and sponsor future topics. "
+            "Thanks for listening to jFunk42 Science Brief.",
         ),
     ]
 
@@ -1118,15 +1164,18 @@ def transcript_chunks(transcript: str, maximum_characters: int = 3_000) -> list[
             chunks.append(remaining)
             break
 
-        sentence_break = re.search(r"(?<=[.!?])(?:\s+|$)", remaining[maximum_characters:])
-        if sentence_break:
-            split_at = maximum_characters + sentence_break.end()
+        window = remaining[: maximum_characters + 1]
+        sentence_ends = [
+            match.end()
+            for match in re.finditer(r"[.!?][\"')\]]*(?=\s)", window)
+            if match.end() <= maximum_characters
+        ]
+        if sentence_ends:
+            split_at = sentence_ends[-1]
         else:
-            split_at = max(
-                remaining.rfind("\n", 0, maximum_characters + 1),
-                remaining.rfind(" ", 0, maximum_characters + 1),
-                maximum_characters,
-            )
+            split_at = max(window.rfind("\n"), window.rfind(" "))
+            if split_at < 1:
+                split_at = maximum_characters
 
         chunks.append(remaining[:split_at].strip())
         remaining = remaining[split_at:].lstrip()
@@ -1181,6 +1230,12 @@ def write_pcm_wav(pcm: bytes, destination: Path) -> None:
         output.writeframes(pcm)
 
 
+def synthesize_narration_pcm(api_key: str, narration: str, speaker: str) -> bytes:
+    chunks = transcript_chunks(narration, maximum_characters=TTS_MAXIMUM_CHARACTERS)
+    segments = [synthesize_pcm(api_key, chunk, speaker) for chunk in chunks]
+    return crossfade_pcm_segments(segments, sample_rate=24000)
+
+
 def write_wav(api_key: str, transcript: str, destination: Path, music: Path) -> None:
     if not music.is_file():
         raise FileNotFoundError(f"Buffer music file does not exist: {music}")
@@ -1190,8 +1245,7 @@ def write_wav(api_key: str, transcript: str, destination: Path, music: Path) -> 
         output.setsampwidth(2)
         output.setframerate(24000)
         for speaker, narration in speaker_segments(transcript):
-            for chunk in transcript_chunks(narration, maximum_characters=TTS_MAXIMUM_CHARACTERS):
-                output.writeframes(synthesize_pcm(api_key, chunk, speaker))
+            output.writeframes(synthesize_narration_pcm(api_key, narration, speaker))
 
 
 def write_closing_wav(api_key: str, episode: dict[str, object], destination: Path, music: Path) -> None:
@@ -1202,8 +1256,7 @@ def write_closing_wav(api_key: str, episode: dict[str, object], destination: Pat
         output.setsampwidth(2)
         output.setframerate(24000)
         for speaker, narration in closing_segments(episode):
-            for chunk in transcript_chunks(narration, maximum_characters=TTS_MAXIMUM_CHARACTERS):
-                output.writeframes(synthesize_pcm(api_key, chunk, speaker))
+            output.writeframes(synthesize_narration_pcm(api_key, narration, speaker))
 
 
 def crossfade_pcm_segments(segments: list[bytes], *, sample_rate: int) -> bytes:
@@ -1459,6 +1512,16 @@ def mix_episode(
     subprocess.run(command, check=True)
 
 
+def episode_title_from_show_notes(show_notes: Path) -> str:
+    content = show_notes.read_text()
+    match = re.search(r"(?is)<h1\b[^>]*>(.*?)</h1>", content)
+    if match:
+        title = re.sub(r"(?is)<[^>]+>", "", match.group(1)).strip()
+        if title:
+            return html.unescape(title)
+    return show_notes.stem.removesuffix("-show-notes")
+
+
 def send_episode_email(
     recipient: str,
     transcript: Path,
@@ -1481,13 +1544,15 @@ def send_episode_email(
     if missing:
         raise SystemExit(f"Cannot email missing episode files: {', '.join(missing)}")
 
+    episode_title = episode_title_from_show_notes(show_notes)
     message = EmailMessage()
-    message["Subject"] = f"{PODCAST_NAME}: {show_notes.stem.removesuffix('-show-notes')}"
+    message["Subject"] = f"{PODCAST_NAME}: {episode_title}"
     message["From"] = sender
     message["To"] = recipient
     message.set_content(
-        "Attached are the episode summary notes, transcript, and audio file for the latest "
-        f"{PODCAST_NAME} episode.\n\n{usage_report or 'Usage details were not collected for this existing episode.'}"
+        f'Attached are the episode summary notes, transcript, and audio file for "{episode_title}", '
+        f"the latest {PODCAST_NAME} episode.\n\n"
+        f"{usage_report or 'Usage details were not collected for this existing episode.'}"
     )
     for attachment in attachments:
         if attachment.suffix == ".mp3":

@@ -2,8 +2,11 @@ import datetime as dt
 import base64
 from email.message import EmailMessage
 from pathlib import Path
+import sqlite3
+import subprocess
 import struct
 import wave
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -33,11 +36,13 @@ from science_briefing_podcast.cli import (
     parse_json_header,
     podcast_duration,
     publish_podcast_episode,
+    publish_repository_files,
     publish_site_episode,
     quiz_payload_is_valid,
     quiz_url,
     reference_narration,
     relevant_trend_terms,
+    recent_candidates,
     remove_production_cues,
     r2_object_key,
     send_episode_email,
@@ -62,6 +67,88 @@ from science_briefing_podcast.cli import (
 
 def test_twenty_minute_target_is_reasonable():
     assert WORDS_FOR_TWENTY_MINUTES == 2600
+
+
+@pytest.mark.parametrize(
+    "feed",
+    [
+        b"""<rss><channel><item><title>RSS 2.0 discovery</title><link>https://example.test/rss-2</link>
+        <description>RSS 2.0 description</description></item></channel></rss>""",
+        b"""<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns="http://purl.org/rss/1.0/"><item rdf:about="https://example.test/rss-1">
+        <title>RSS 1.0 discovery</title><link>https://example.test/rss-1</link>
+        <description>RSS 1.0 description</description></item></rdf:RDF>""",
+    ],
+)
+def test_recent_candidates_supports_rss_2_and_namespaced_rss_1_feeds(monkeypatch, tmp_path, feed):
+    monkeypatch.setattr("science_briefing_podcast.cli.FEEDS", (("Test source", "https://example.test/feed"),))
+    monkeypatch.setattr("science_briefing_podcast.cli.fetch", lambda _: feed)
+    history = sqlite3.connect(tmp_path / "history.db")
+    history.execute("CREATE TABLE topics (url TEXT, title TEXT)")
+
+    candidates = recent_candidates(history)
+
+    assert candidates == [
+        {
+            "source": "Test source",
+            "title": "RSS 2.0 discovery" if b"RSS 2.0" in feed else "RSS 1.0 discovery",
+            "url": "https://example.test/rss-2" if b"RSS 2.0" in feed else "https://example.test/rss-1",
+            "description": "RSS 2.0 description" if b"RSS 2.0" in feed else "RSS 1.0 description",
+        }
+    ]
+
+
+def test_recent_candidates_reports_malformed_feed_context(monkeypatch, tmp_path):
+    url = "https://example.test/broken-feed"
+    monkeypatch.setattr("science_briefing_podcast.cli.FEEDS", (("Broken source", url),))
+    monkeypatch.setattr(
+        "science_briefing_podcast.cli.fetch",
+        lambda _: b"<rss>\n<channel>\n<item>unescaped & character</item>\n</channel>\n</rss>",
+    )
+    history = sqlite3.connect(tmp_path / "history.db")
+    history.execute("CREATE TABLE topics (url TEXT, title TEXT)")
+
+    with pytest.raises(RuntimeError) as error:
+        recent_candidates(history)
+
+    message = str(error.value)
+    assert "Invalid XML from Broken source feed" in message
+    assert url in message
+    assert "received 68 bytes" in message
+    assert "unescaped & character" in message
+    assert isinstance(error.value.__cause__, ET.ParseError)
+
+
+def test_recent_candidates_skips_malformed_feed_when_another_feed_succeeds(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "science_briefing_podcast.cli.FEEDS",
+        (
+            ("Broken source", "https://example.test/broken-feed"),
+            ("Working source", "https://example.test/working-feed"),
+        ),
+    )
+    monkeypatch.setattr(
+        "science_briefing_podcast.cli.fetch",
+        lambda url: (
+            b"<rss><channel><item>unescaped & character</item></channel></rss>"
+            if "broken" in url
+            else b"""<rss><channel><item><title>Working discovery</title>
+            <link>https://example.test/working-discovery</link></item></channel></rss>"""
+        ),
+    )
+    history = sqlite3.connect(tmp_path / "history.db")
+    history.execute("CREATE TABLE topics (url TEXT, title TEXT)")
+
+    candidates = recent_candidates(history)
+
+    assert candidates == [
+        {
+            "source": "Working source",
+            "title": "Working discovery",
+            "url": "https://example.test/working-discovery",
+            "description": "",
+        }
+    ]
 
 
 def test_episode_stamp_includes_the_24_hour():
@@ -163,7 +250,7 @@ def test_tts_input_contains_only_spoken_narration():
 def test_tts_voice_and_mastering_target_are_fixed():
     assert TTS_VOICE == "Kore"
     assert COUNTERPOINT_TTS_VOICE == "Puck"
-    assert LOUDNESS_FILTER == "dynaudnorm=f=100:g=31:p=0.95:m=100,loudnorm=I=-16:LRA=7:TP=-1.5"
+    assert LOUDNESS_FILTER == "loudnorm=I=-16:LRA=7:TP=-1.5"
 
 
 def test_reference_narration_lists_selected_source_titles():
@@ -180,12 +267,13 @@ def test_reference_narration_lists_selected_source_titles():
     )
 
 
-def test_transcript_chunks_continue_to_the_next_sentence_boundary():
+def test_transcript_chunks_split_at_the_last_sentence_boundary_within_the_limit():
     transcript = "One short sentence. Another short sentence. Final sentence."
 
-    chunks = transcript_chunks(transcript, maximum_characters=25)
+    chunks = transcript_chunks(transcript, maximum_characters=45)
 
     assert chunks == ["One short sentence. Another short sentence.", "Final sentence."]
+    assert all(len(chunk) <= 45 for chunk in chunks)
 
 
 def test_transcript_chunks_bounds_a_single_long_paragraph():
@@ -385,6 +473,9 @@ def test_closing_segments_restate_both_arguments_then_invite_quiz():
         "My strongest qualification: The result still needs replication.",
     )
     assert QUIZ_PAGE_URL.removeprefix("https://") in segments[3][1]
+    assert "member at patreon.com/jFunk42" in segments[3][1]
+    assert "suggest fixes and improvements" in segments[3][1]
+    assert "sponsor future topics" in segments[3][1]
 
 
 def test_glossary_for_transcript_extracts_specialist_terms():
@@ -698,6 +789,60 @@ def test_r2_upload_uses_put_and_supports_an_object_prefix(tmp_path, monkeypatch)
     assert captured["method"] == "PUT"
 
 
+@pytest.mark.parametrize("pending_commit,conflict", [(False, False), (True, False), (False, True)])
+def test_publish_repository_files_integrates_remote_updates(tmp_path, monkeypatch, pending_commit, conflict):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    helper = tmp_path / ".config/github/git-credential-helper.sh"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("#!/bin/sh\nexit 1\n")
+
+    def git(directory, *args):
+        return subprocess.run(
+            ["git", "-C", str(directory), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    remote = tmp_path / "remote.git"
+    writer = tmp_path / "writer"
+    repository = tmp_path / "publisher"
+    git(tmp_path, "init", "--bare", "--initial-branch=main", str(remote))
+    git(tmp_path, "clone", str(remote), str(writer))
+    git(writer, "config", "user.name", "Test")
+    git(writer, "config", "user.email", "test@example.test")
+    (writer / "episode.xml").write_text("Initial feed\n")
+    git(writer, "add", ".")
+    git(writer, "commit", "-m", "Initial website")
+    git(writer, "push", "origin", "main")
+    git(tmp_path, "clone", str(remote), str(repository))
+    git(repository, "config", "user.name", "Test")
+    git(repository, "config", "user.email", "test@example.test")
+
+    remote_file = "episode.xml" if conflict else "privacy.html"
+    (writer / remote_file).write_text("Remote website update\n")
+    git(writer, "add", ".")
+    git(writer, "commit", "-m", "Remote update")
+    git(writer, "push", "origin", "main")
+    episode = repository / "episode.xml"
+    episode.write_text("New episode\n")
+    if pending_commit:
+        git(repository, "add", ".")
+        git(repository, "commit", "-m", "Previously unpushed episode")
+
+    if conflict:
+        with pytest.raises(subprocess.CalledProcessError):
+            publish_repository_files(repository, [episode], "Publish episode")
+        assert git(remote, "show", "main:episode.xml") == "Remote website update"
+        assert git(repository, "status", "--porcelain").startswith("UU")
+    else:
+        publish_repository_files(repository, [episode], "Publish episode")
+        assert git(remote, "show", "main:episode.xml") == "New episode"
+        assert git(remote, "show", "main:privacy.html") == "Remote website update"
+        assert git(repository, "status", "--porcelain") == ""
+        assert git(repository, "rev-parse", "HEAD") == git(remote, "rev-parse", "main")
+
+
 def test_podcast_duration_formats_minutes_and_seconds(tmp_path, monkeypatch):
     audio = tmp_path / "episode.mp3"
     audio.write_bytes(b"MP3")
@@ -791,7 +936,7 @@ def test_send_episode_email_attaches_episode_files(tmp_path, monkeypatch):
     audio = tmp_path / "2026-09-17.mp3"
     cover_art = tmp_path / "2026-09-17-cover.png"
     transcript.write_text("Transcript")
-    notes.write_text("Notes")
+    notes.write_text("<h1>How Stars Form</h1>")
     audio.write_bytes(b"MP3")
     cover_art.write_bytes(b"PNG")
     monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
@@ -802,7 +947,8 @@ def test_send_episode_email_attaches_episode_files(tmp_path, monkeypatch):
     send_episode_email("jfunk42app@gmail.com", transcript, notes, audio, cover_art)
 
     assert FakeSmtp.sent_message["To"] == "jfunk42app@gmail.com"
-    assert FakeSmtp.sent_message["Subject"].startswith("jFunk42 Science Brief:")
+    assert FakeSmtp.sent_message["Subject"] == "jFunk42 Science Brief: How Stars Form"
+    assert '"How Stars Form"' in FakeSmtp.sent_message.get_body(preferencelist=("plain",)).get_content()
     attachments = list(FakeSmtp.sent_message.iter_attachments())
     assert len(attachments) == 4
     assert attachments[-1].get_filename() == "2026-09-17-cover.png"
