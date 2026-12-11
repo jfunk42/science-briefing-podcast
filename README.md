@@ -129,3 +129,38 @@ alternate interpretations, and avoid false balance. Rendering keeps each labelle
 and synthesizes it with its assigned voice. During the buffered closing music, the episode gives
 references, each voice restates its strongest argument, and listeners are invited to the
 corresponding quiz at `https://jfunk42.com/podcast-quizzes/`.
+
+## Generation evaluation
+
+From the repository root, replay the bundled synthetic Gemini responses without making network
+requests or running the scheduler:
+
+```bash
+python -m pip install -e . requests
+python -m scripts.evaluate_generation
+```
+
+For the same comparison through LangSmith's local evaluator (no API key or uploads):
+
+```bash
+python -m pip install -e '.[evaluation]' requests
+python -m scripts.evaluate_generation --langsmith-local
+```
+
+The JSON report compares baseline and candidate fixtures on the same case IDs. Deltas are
+candidate minus baseline. Check the stage outcomes, validation retries, citation membership,
+speaker labels, and allowed trend terms. Tokens come from fixture metadata; replay latency is
+local parsing and harness time, not Gemini latency. These fixtures test behavior, not whether a
+prompt improves live results. For a manual quality comparison, check whether both sources
+support the claims, whether the script states meaningful limits, and whether the counterpoint
+tests the conclusion without suggesting false balance.
+
+To demonstrate hosted tracing separately, configure `LANGSMITH_API_KEY` and explicitly choose a
+synthetic-only LangSmith project:
+
+```bash
+python -m scripts.evaluate_generation --upload-synthetic --project science-briefing-synthetic
+```
+
+This sends bundled synthetic case identifiers and per-case validation metrics, not prompts,
+transcripts, source URLs, or production traces. Neither evaluation mode changes the scheduled job.

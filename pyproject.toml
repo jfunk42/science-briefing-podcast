@@ -7,6 +7,9 @@ dependencies = [
     "google-auth>=2.0",
 ]
 
+[project.optional-dependencies]
+evaluation = ["langsmith==0.4.46"]
+
 [project.scripts]
 science-briefing = "science_briefing_podcast.cli:main"
 

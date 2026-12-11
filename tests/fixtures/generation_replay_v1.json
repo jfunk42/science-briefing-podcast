@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "candidates": [
+    {"title": "Mock water tank measurements", "url": "https://example.test/tank", "description": "A synthetic water tank study measured circulation."},
+    {"title": "Mock water tank review", "url": "https://example.test/review", "description": "A synthetic review describes sampling limits."}
+  ],
+  "trends": ["water tank"],
+  "script": "TITLE: Water tank model\nSOURCES: [\"https://example.test/tank\", \"https://example.test/review\"]\nCONCEPTS: [\"Flow\", \"Sampling\", \"Limits\"]\nGLOSSARY: [{\"term\": \"Circulation\", \"definition\": \"Movement around a system.\"}, {\"term\": \"Calibration\", \"definition\": \"Checking a measurement against a reference.\"}, {\"term\": \"Variability\", \"definition\": \"How much measurements differ.\"}]\nDESCRIPTION: A water tank model shows why measurements need context.\nTREND_TERMS: [\"water tank\"]\nHOST_TAKEAWAY: The mock tank showed circulation.\nCOUNTERPOINT_TAKEAWAY: The result is limited to one tank.\nHOST:\nThe mock tank showed circulation.\nCOUNTERPOINT:\nOne tank is not an entire lake.",
+  "quiz": {
+    "description": "Review the synthetic water tank model.",
+    "tags": ["flow", "sampling"],
+    "questions": [
+      {
+        "question": "What was measured?",
+        "choices": [
+          {"text": "Circulation", "correct": true, "explanation": "The mock study measured circulation.", "source": {"label": "Mock measurements", "url": "https://example.test/tank"}},
+          {"text": "Sunlight", "correct": false, "explanation": "The model did not measure lighting."},
+          {"text": "Rainfall", "correct": false, "explanation": "No precipitation was sampled."},
+          {"text": "Lake depth", "correct": false, "explanation": "This was a tank, not a lake."}
+        ]
+      },
+      {
+        "question": "What limits the conclusion?",
+        "choices": [
+          {"text": "One tank", "correct": true, "explanation": "Only one tank was modeled.", "source": {"label": "Mock review", "url": "https://example.test/review"}},
+          {"text": "Too many lakes", "correct": false, "explanation": "No lakes were modeled."},
+          {"text": "No water", "correct": false, "explanation": "The tank held water."},
+          {"text": "No circulation", "correct": false, "explanation": "The mock study observed circulation."}
+        ]
+      },
+      {
+        "question": "How should the finding be described?",
+        "choices": [
+          {"text": "Limited to the model", "correct": true, "explanation": "The evidence describes a specific model.", "source": {"label": "Mock review", "url": "https://example.test/review"}},
+          {"text": "Universal proof", "correct": false, "explanation": "The experiment was not universal."},
+          {"text": "A weather forecast", "correct": false, "explanation": "No weather was forecast."},
+          {"text": "An ocean survey", "correct": false, "explanation": "Oceans were not sampled."}
+        ]
+      }
+    ]
+  },
+  "variants": {
+    "baseline": {
+      "valid-pair": {"script": ["valid_script"], "quiz": ["valid_quiz"]},
+      "script-retry": {"script": ["invalid_script", "valid_script"], "quiz": ["valid_quiz"]},
+      "quiz-citation": {"script": ["valid_script"], "quiz": ["invalid_citation"]},
+      "script-rejected": {"script": ["invalid_script", "invalid_script"], "quiz": []}
+    },
+    "candidate": {
+      "valid-pair": {"script": ["valid_script"], "quiz": ["valid_quiz"]},
+      "script-retry": {"script": ["valid_script"], "quiz": ["valid_quiz"]},
+      "quiz-citation": {"script": ["valid_script"], "quiz": ["valid_quiz"]},
+      "script-rejected": {"script": ["invalid_script", "valid_script"], "quiz": ["valid_quiz"]}
+    }
+  }
+}
