@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
+from functools import partial
 from http.client import HTTPSConnection
 import json
 import os
@@ -14,10 +15,14 @@ from time import perf_counter
 from unittest.mock import patch
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+from google.genai import models, types
+from langsmith import tracing_context
+from tenacity import Retrying
+
 from science_briefing_podcast import cli
 
-FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/generation_replay_v1.json"
-EVALUATOR_VERSION = 1
+FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/generation_replay_v2.json"
+EVALUATOR_VERSION = 2
 VARIANTS = ("baseline", "candidate")
 
 
@@ -25,25 +30,44 @@ def load_fixture() -> dict:
     return json.loads(FIXTURE.read_text(encoding="utf-8"))
 
 
-def responses(fixture: dict) -> dict[str, dict]:
-    script, quiz = fixture["script"], json.dumps(fixture["quiz"])
+def quiz_responses(fixture: dict) -> dict[str, dict]:
+    quiz = json.dumps(fixture["quiz"])
     review_url = fixture["candidates"][1]["url"]
     texts = {
-        "valid_script": script,
-        "invalid_script": "TITLE: Missing transcript and metadata",
         "valid_quiz": quiz,
         "invalid_citation": quiz.replace(review_url, "https://example.test/unapproved"),
     }
     return {
         name: {
             "steps": [{"content": [{"type": "text", "text": text}]}],
-            **(
-                {"usage_metadata": {"input_token_count": 120, "output_token_count": 80}}
-                if name != "invalid_script" else {}
-            ),
+            "usage_metadata": {"input_token_count": 120, "output_token_count": 80},
         }
         for name, text in texts.items()
     }
+
+
+def draft_beat(beat: dict) -> dict:
+    def sample(sentence: str, words: int) -> str:
+        vocab = sentence.split()
+        return " ".join(vocab[index % len(vocab)] for index in range(words))
+
+    words = beat["target_words"] // 2
+    return {
+        "turns": [
+            {"speaker": "HOST", "text": sample("The mock tank showed circulation.", words)},
+            {"speaker": "COUNTERPOINT", "text": sample("The excerpts describe sampling limits.", beat["target_words"] - words)},
+        ],
+        "summary": beat["title"],
+    }
+
+
+def generation_response(payload: dict, *, with_tokens: bool = True) -> types.GenerateContentResponse:
+    return types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(parts=[types.Part(text=json.dumps(payload))]))],
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=120, candidates_token_count=80, cached_content_token_count=20, total_token_count=200,
+        ) if with_tokens else None,
+    )
 
 
 def quiz_citations_approved(payload: object, source_urls: set[str]) -> bool | None:
@@ -62,82 +86,118 @@ def quiz_citations_approved(payload: object, source_urls: set[str]) -> bool | No
 
 
 def replay(case: dict, fixture: dict) -> dict:
-    prerecorded = responses(fixture)
+    prerecorded = quiz_responses(fixture)
     stages = {}
-    parser, quiz_validator = cli.parse_episode_output, cli.quiz_payload_is_valid
+    outline_attempts = iter(case["script"])
+    quiz_attempts = iter(case["quiz"])
+    attempts: list[dict] = []
+    checks = {}
+    quiz_validator = cli.quiz_payload_is_valid
 
-    def run_stage(stage, generate):
-        attempts = []
-        remaining = iter(case[stage])
-        checks = {}
+    def record(step, model, input_tokens, output_tokens):
+        repeated = bool(attempts and attempts[-1]["step"] == step)
+        if attempts:
+            attempts[-1]["accepted"] = not repeated
+        attempts.append({
+            "step": step,
+            "model": model,
+            "attempt": attempts[-1]["attempt"] + 1 if repeated else 1,
+            "fixture_tokens": {"input": input_tokens, "output": output_tokens} if input_tokens is not None else None,
+            "accepted": None,
+        })
 
-        def exchange(_key, model, _payload, timeout=180):
-            response_name = next(remaining, None)
-            if response_name is None:
-                raise RuntimeError(f"Missing replay response for {stage} attempt {len(attempts) + 1}.")
-            response = prerecorded[response_name]
-            usage = cli.GeminiUsage()
-            usage.record(model, response)
-            attempts.append({
-                "model": model,
-                "attempt": len(attempts) + 1,
-                "fixture_tokens": (
-                    {"input": usage.prompt_tokens, "output": usage.output_tokens}
-                    if usage.received_usage_metadata else None
-                ),
-                "accepted": None,
-            })
-            return response
+    def structured_exchange(_client, *, model, contents, config):
+        data = json.loads(contents[-1].parts[0].text)
+        schema = config.response_json_schema["title"]
+        if schema == "EpisodeOutline":
+            name = next(outline_attempts, None)
+            if name not in {"invalid_outline", "valid_outline"}:
+                raise RuntimeError("Missing or unknown replay response for outline.")
+            step, valid = "outline", name == "valid_outline"
+            outline = fixture["outline"]
+            payload = outline if valid else {**outline, "sources": ["https://example.test/unapproved", outline["sources"][1]]}
+        elif schema == "DraftSegment":
+            step, valid = f"beat-{len(data['previous_summaries']) + 1}", True
+            payload = draft_beat(data["beat"])
+        elif schema == "GroundedScript":
+            step, valid = "grounding", True
+            payload = {key: data[key] for key in ("host_takeaway", "counterpoint_takeaway")}
+            payload["turns"] = data["draft"]
+        else:
+            raise RuntimeError(f"Unknown replay schema: {schema}.")
+        response = generation_response(payload, with_tokens=valid)
+        usage = response.usage_metadata
+        record(step, model.removeprefix("models/"),
+               usage.prompt_token_count if usage else None, usage.candidates_token_count if usage else None)
+        return response
 
-        def parse(output, candidates, allowed_trend_terms=None):
-            result = parser(output, candidates, allowed_trend_terms)
-            attempts[-1]["accepted"] = result is not None
-            if result:
-                episode, transcript = result
-                shortlisted = {candidate["url"] for candidate in candidates[:20]}
-                checks.update({
-                    "citations_approved": all(source["url"] in shortlisted for source in episode["sources"]),
-                    "both_voices": {voice for voice, _ in cli.speaker_segments(transcript)}
-                    == {cli.HOST_SPEAKER, cli.COUNTERPOINT_SPEAKER},
-                    "approved_trends": set(episode["trend_terms"]).issubset(allowed_trend_terms or ()),
-                })
-            return result
+    def quiz_exchange(_key, model, _payload, timeout=180):
+        name = next(quiz_attempts, None)
+        if name not in prerecorded:
+            raise RuntimeError("Missing or unknown replay response for quiz.")
+        response = prerecorded[name]
+        usage = response["usage_metadata"]
+        record("quiz", model, usage["input_token_count"], usage["output_token_count"])
+        return response
 
-        def validate_quiz(payload, source_urls):
-            accepted = quiz_validator(payload, source_urls)
-            attempts[-1]["accepted"] = accepted
-            checks["citations_approved"] = quiz_citations_approved(payload, source_urls)
-            return accepted
+    def validate_quiz(payload, source_urls):
+        accepted = quiz_validator(payload, source_urls)
+        checks["citations_approved"] = quiz_citations_approved(payload, source_urls)
+        return accepted
 
-        started = perf_counter()
-        with (
-            patch.object(cli, "gemini_interaction", exchange),
-            patch.object(cli, "parse_episode_output", parse),
-            patch.object(cli, "quiz_payload_is_valid", validate_quiz),
-        ):
-            try:
-                result = generate()
-            except ValueError:
-                if not attempts or any(attempt["accepted"] is not False for attempt in attempts):
-                    raise
-                result = None
-        if next(remaining, None) is not None:
-            raise RuntimeError(f"Unused replay response for {stage}.")
+    def finish_stage(stage, result, started, remaining):
+        if next(remaining, None) is not None or not attempts:
+            raise RuntimeError(f"Replay did not consume exactly the expected responses for {stage}.")
+        attempts[-1]["accepted"] = result is not None
         stages[stage] = {
             "outcome": "accepted" if result is not None else "validation_failed",
-            "retries": max(0, len(attempts) - 1),
+            "retries": sum(attempt["attempt"] > 1 for attempt in attempts),
             "replay_latency_ms": round((perf_counter() - started) * 1000, 3),
-            "attempts": attempts,
-            "checks": checks,
+            "attempts": attempts.copy(),
+            "checks": checks.copy(),
         }
-        return result
 
-    episode = run_stage("script", lambda: cli.write_script("replay", fixture["candidates"], fixture["trends"]))
-    if episode is not None:
-        topic, transcript = episode
-        run_stage("quiz", lambda: cli.write_quiz("replay", topic, transcript, "2000-01-01"))
-    elif case["quiz"]:
-        raise RuntimeError("Quiz responses were configured for a rejected script.")
+    started = perf_counter()
+    with (
+        patch.object(models.Models, "generate_content", structured_exchange),
+        patch("langchain_core.runnables.retry.Retrying", partial(Retrying, sleep=lambda _: None)),
+    ):
+        try:
+            episode = cli.write_script("replay", fixture["candidates"], fixture["trends"])
+        except ValueError:
+            if not attempts or attempts[-1]["step"] != "outline" or attempts[-1]["fixture_tokens"] is not None:
+                raise
+            episode = None
+    if episode is None:
+        finish_stage("script", None, started, outline_attempts)
+        if case["quiz"]:
+            raise RuntimeError("Quiz responses were configured for a rejected script.")
+        return stages
+
+    topic, transcript = episode
+    shortlisted = {candidate["url"] for candidate in fixture["candidates"][:20]}
+    checks.update({
+        "citations_approved": all(source["url"] in shortlisted for source in topic["sources"]),
+        "both_voices": {voice for voice, _ in cli.speaker_segments(transcript)}
+        == {cli.HOST_SPEAKER, cli.COUNTERPOINT_SPEAKER},
+        "approved_trends": set(topic["trend_terms"]).issubset(fixture["trends"]),
+    })
+    finish_stage("script", episode, started, outline_attempts)
+
+    attempts.clear()
+    checks.clear()
+    started = perf_counter()
+    with (
+        patch.object(cli, "gemini_interaction", quiz_exchange),
+        patch.object(cli, "quiz_payload_is_valid", validate_quiz),
+    ):
+        try:
+            quiz = cli.write_quiz("replay", topic, transcript, "2000-01-01")
+        except ValueError:
+            if checks.get("citations_approved") is not False:
+                raise
+            quiz = None
+    finish_stage("quiz", quiz, started, quiz_attempts)
     return stages
 
 
@@ -157,7 +217,7 @@ def evaluate_local(fixture: dict, variant: str, *, use_langsmith: bool) -> dict:
     if not use_langsmith:
         return {case_id: replay(case, fixture) for case_id, case in cases.items()}
 
-    from langsmith import Client, tracing_context
+    from langsmith import Client
     from langsmith.evaluation import evaluate
     from langsmith.schemas import Example, LangSmithInfo
     from requests import Session

@@ -18,7 +18,6 @@ from science_briefing_podcast.cli import (
     INTRODUCTION,
     IMAGE_GENERATION_ATTEMPTS,
     LOUDNESS_FILTER,
-    MINIMUM_SOURCES,
     PODCAST_NAME,
     QUIZ_PAGE_URL,
     TTS_GENERATION_ATTEMPTS,
@@ -32,8 +31,6 @@ from science_briefing_podcast.cli import (
     interaction_image,
     links_in_show_notes,
     mix_episode,
-    parse_episode_output,
-    parse_json_header,
     podcast_duration,
     publish_podcast_episode,
     publish_repository_files,
@@ -399,62 +396,6 @@ def test_write_wav_retries_incomplete_gemini_audio_response(tmp_path, monkeypatc
 
     assert len(calls) == 2
     assert all(call[0][2]["input"].endswith("Complete narration.") for call in calls)
-
-
-def test_parse_json_header_reads_multi_source_metadata():
-    lines = [
-        "SOURCES: [\"https://example.test/one\", \"https://example.test/two\"]",
-        "CONCEPTS: [\"One concept\", \"Another concept\"]",
-    ]
-
-    assert parse_json_header(lines, "SOURCES:") == [
-        "https://example.test/one",
-        "https://example.test/two",
-    ]
-    assert len(parse_json_header(lines, "SOURCES:")) >= MINIMUM_SOURCES
-    assert parse_json_header(lines, "CONCEPTS:") == ["One concept", "Another concept"]
-
-
-def test_parse_episode_output_accepts_bold_headers_and_multiline_json():
-    candidates = [
-        {"title": "First source", "url": "https://example.test/one"},
-        {"title": "Second source", "url": "https://example.test/two"},
-    ]
-    output = """**TITLE:** A formatted response
-**SOURCES:**
-[
-  "https://example.test/one",
-  "https://example.test/two"
-]
-**CONCEPTS:** ["One", "Two", "Three"]
-**GLOSSARY:**
-[
-  {"term": "Term one", "definition": "Definition one."},
-  {"term": "Term two", "definition": "Definition two."},
-  {"term": "Term three", "definition": "Definition three."}
-]
-**DESCRIPTION:** A careful look at a formatted response to science evidence.
-**TREND_TERMS:** ["formatted response"]
-**HOST_TAKEAWAY:** The selected sources support the result.
-**COUNTERPOINT_TAKEAWAY:** The result needs confirmation beyond these sources.
-HOST: The episode narration begins here.
-COUNTERPOINT: A counterpoint checks the evidence."""
-
-    episode, transcript = parse_episode_output(output, candidates)
-
-    assert episode["title"] == "A formatted response"
-    assert [source["url"] for source in episode["sources"]] == [
-        "https://example.test/one",
-        "https://example.test/two",
-    ]
-    assert episode["description"] == "A careful look at a formatted response to science evidence."
-    assert episode["trend_terms"] == ["formatted response"]
-    assert transcript == (
-        "HOST: The episode narration begins here.\n"
-        "COUNTERPOINT: A counterpoint checks the evidence."
-    )
-    assert parse_episode_output(output, candidates, allowed_trend_terms=["formatted response"])
-    assert parse_episode_output(output, candidates, allowed_trend_terms=["unrelated trend"]) is None
 
 
 def test_closing_segments_restate_both_arguments_then_invite_quiz():

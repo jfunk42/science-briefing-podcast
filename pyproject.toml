@@ -5,10 +5,14 @@ description = "Generate science-news podcast episodes with Gemini."
 requires-python = ">=3.10"
 dependencies = [
     "google-auth>=2.0",
+    "langchain-core>=1.2,<2",
+    "langchain-google-genai>=4,<5",
+    "langgraph>=1,<2",
+    "pydantic>=2.7,<3",
 ]
 
 [project.optional-dependencies]
-evaluation = ["langsmith==0.4.46"]
+evaluation = ["langsmith>=0.4.46,<1"]
 
 [project.scripts]
 science-briefing = "science_briefing_podcast.cli:main"

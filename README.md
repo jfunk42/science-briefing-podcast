@@ -19,7 +19,7 @@ computer: virtual environments embed absolute interpreter paths and must be crea
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-pip install -e . pytest
+pip install -e . pytest requests
 science-briefing --dry-run
 ```
 
@@ -88,11 +88,10 @@ bronze-and-cosmic-blue badge style. The scheduler configures this script for 2:0
 `~/.config/science-briefing-podcast/Street_Corner_Science.mp3` file for the short opener and then
 plays that complete track after the narration.
 
-The scheduled job runs the local Python generator directly and uses Gemini's REST API for every
-AI-generated artifact: the episode script, quiz, cover art, and TTS narration. It does not invoke
-or require a GitHub Copilot session, Copilot token budget, or an interactive terminal. As long as
-the Gemini project has available billing and quota, scheduled episodes can run while Copilot is
-unavailable.
+The scheduled job uses the repository's `.venv` when available. It runs the local Python
+generator without a GitHub Copilot session, Copilot token budget, or interactive terminal.
+Script generation calls Gemini through LangChain and LangGraph; quiz, cover art, and TTS
+narration still call Gemini's REST API directly.
 
 Create `~/.config/science-briefing-podcast/r2.conf` with S3-compatible Cloudflare R2 credentials:
 
@@ -123,6 +122,11 @@ phrase is used in the episode description only when it has specific lexical over
 source-backed science shortlist; unrelated trends are discarded rather than used as misleading
 SEO language.
 
+The script graph plans an outline from the top 20 RSS items, drafts each beat with summaries
+of earlier beats for continuity, and reviews the assembled dialogue against the selected RSS
+titles and descriptions. It returns about 2,600 spoken words only if the final output passes
+length and speaker validation. Each model call gets up to three attempts.
+
 Every new transcript alternates labelled `HOST:` and `COUNTERPOINT:` blocks. The counterpoint
 voice must use the selected sources to test the host's conclusion, cover limitations or credible
 alternate interpretations, and avoid false balance. Rendering keeps each labelled turn separate
@@ -148,11 +152,12 @@ python -m scripts.evaluate_generation --langsmith-local
 ```
 
 The JSON report compares baseline and candidate fixtures on the same case IDs. Deltas are
-candidate minus baseline. Check the stage outcomes, validation retries, citation membership,
-speaker labels, and allowed trend terms. Tokens come from fixture metadata; replay latency is
-local parsing and harness time, not Gemini latency. These fixtures test behavior, not whether a
-prompt improves live results. For a manual quality comparison, check whether both sources
-support the claims, whether the script states meaningful limits, and whether the counterpoint
+candidate minus baseline. Check the outline, beat, and grounding attempts, quiz outcomes,
+citation membership, speaker labels, and allowed trend terms. Tokens come from fixture
+metadata; replay latency is local processing time, not Gemini latency. The synthetic grounding
+response does not test whether Gemini catches unsupported claims in a live run. For a manual
+quality comparison, check whether both sources support the claims, whether the script states
+meaningful limits, and whether the counterpoint
 tests the conclusion without suggesting false balance.
 
 To demonstrate hosted tracing separately, configure `LANGSMITH_API_KEY` and explicitly choose a

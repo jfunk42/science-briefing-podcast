@@ -1,11 +1,30 @@
 {
-  "version": 1,
+  "version": 2,
   "candidates": [
     {"title": "Mock water tank measurements", "url": "https://example.test/tank", "description": "A synthetic water tank study measured circulation."},
     {"title": "Mock water tank review", "url": "https://example.test/review", "description": "A synthetic review describes sampling limits."}
   ],
   "trends": ["water tank"],
-  "script": "TITLE: Water tank model\nSOURCES: [\"https://example.test/tank\", \"https://example.test/review\"]\nCONCEPTS: [\"Flow\", \"Sampling\", \"Limits\"]\nGLOSSARY: [{\"term\": \"Circulation\", \"definition\": \"Movement around a system.\"}, {\"term\": \"Calibration\", \"definition\": \"Checking a measurement against a reference.\"}, {\"term\": \"Variability\", \"definition\": \"How much measurements differ.\"}]\nDESCRIPTION: A water tank model shows why measurements need context.\nTREND_TERMS: [\"water tank\"]\nHOST_TAKEAWAY: The mock tank showed circulation.\nCOUNTERPOINT_TAKEAWAY: The result is limited to one tank.\nHOST:\nThe mock tank showed circulation.\nCOUNTERPOINT:\nOne tank is not an entire lake.",
+  "outline": {
+    "title": "Water tank model",
+    "sources": ["https://example.test/tank", "https://example.test/review"],
+    "concepts": ["Flow", "Sampling", "Limits"],
+    "glossary": [
+      {"term": "Circulation", "definition": "Movement around a system."},
+      {"term": "Calibration", "definition": "Checking a measurement against a reference."},
+      {"term": "Variability", "definition": "How much measurements differ."}
+    ],
+    "description": "A water tank model shows why measurements need context.",
+    "trend_terms": ["water tank"],
+    "host_takeaway": "The mock tank showed circulation.",
+    "counterpoint_takeaway": "The excerpts describe sampling limits.",
+    "beats": [
+      {"title": "Opening", "focus_points": ["The tank model"], "host_angle": "Introduce the model.", "counterpoint_critique": "Distinguish a model from a natural setting.", "target_words": 600},
+      {"title": "Measurement", "focus_points": ["Circulation"], "host_angle": "Explain what was measured.", "counterpoint_critique": "Ask what the report does not specify.", "target_words": 700},
+      {"title": "Sampling", "focus_points": ["Sampling limits"], "host_angle": "Connect the two reports.", "counterpoint_critique": "Describe the limits without assuming details.", "target_words": 700},
+      {"title": "Synthesis", "focus_points": ["Evidence and open questions"], "host_angle": "Restate the observation.", "counterpoint_critique": "Identify what remains unanswered.", "target_words": 600}
+    ]
+  },
   "quiz": {
     "description": "Review the synthetic water tank model.",
     "tags": ["flow", "sampling"],
@@ -41,16 +60,16 @@
   },
   "variants": {
     "baseline": {
-      "valid-pair": {"script": ["valid_script"], "quiz": ["valid_quiz"]},
-      "script-retry": {"script": ["invalid_script", "valid_script"], "quiz": ["valid_quiz"]},
-      "quiz-citation": {"script": ["valid_script"], "quiz": ["invalid_citation"]},
-      "script-rejected": {"script": ["invalid_script", "invalid_script"], "quiz": []}
+      "valid-pair": {"script": ["valid_outline"], "quiz": ["valid_quiz"]},
+      "script-retry": {"script": ["invalid_outline", "valid_outline"], "quiz": ["valid_quiz"]},
+      "quiz-citation": {"script": ["valid_outline"], "quiz": ["invalid_citation"]},
+      "script-rejected": {"script": ["invalid_outline", "invalid_outline", "invalid_outline"], "quiz": []}
     },
     "candidate": {
-      "valid-pair": {"script": ["valid_script"], "quiz": ["valid_quiz"]},
-      "script-retry": {"script": ["valid_script"], "quiz": ["valid_quiz"]},
-      "quiz-citation": {"script": ["valid_script"], "quiz": ["valid_quiz"]},
-      "script-rejected": {"script": ["invalid_script", "valid_script"], "quiz": ["valid_quiz"]}
+      "valid-pair": {"script": ["valid_outline"], "quiz": ["valid_quiz"]},
+      "script-retry": {"script": ["valid_outline"], "quiz": ["valid_quiz"]},
+      "quiz-citation": {"script": ["valid_outline"], "quiz": ["valid_quiz"]},
+      "script-rejected": {"script": ["invalid_outline", "valid_outline"], "quiz": ["valid_quiz"]}
     }
   }
 }
