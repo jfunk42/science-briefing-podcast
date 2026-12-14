@@ -22,9 +22,10 @@
   `data/history.sqlite3`. Google Trends phrases are eligible only when they overlap the
   science shortlist. Successful generation and any requested publishing precede recording
   sources in history and appending to `data/topics.md`.
-- Gemini's REST API generates the script, quiz, cover art, and speech. Keep the script prompt
-  and parser in sync: metadata references at least two distinct shortlisted source URLs, and
-  `HOST:` and `COUNTERPOINT:` blocks drive separate voice synthesis. The FFmpeg assembly adds
+- The script graph uses structured Gemini responses for the outline, beat drafts, and final
+  grounding review; the quiz, cover art, and speech still use Gemini's REST API directly.
+  Preserve the shortlisted source URLs in the metadata and `HOST:` and `COUNTERPOINT:` blocks
+  in the final transcript for separate voice synthesis. The FFmpeg assembly adds
   the opening disclaimer, closes with references, both takeaways, and a quiz invitation, and
   plays the full outro track. The quiz has three four-choice questions, each with a single
   correct answer that cites a selected source.
@@ -35,10 +36,18 @@
 ## Scheduled publishing
 
 - `scripts/run-scheduled-episode.sh` is the cron entry point (09:00 UTC Monday, Wednesday, Friday,
-  and Saturday). It runs the Python CLI directly, without a Copilot session, and reads local
-  configuration and music from `~/.config/science-briefing-podcast/`. See `README.md` for the
+  and Saturday). It uses the repository's `.venv` if available, runs the Python CLI directly
+  without a Copilot session, and reads local configuration and music from
+  `~/.config/science-briefing-podcast/`. See `README.md` for the
   off-repo credential setup. The wrapper preflights the Search Console credential and sends a
   failure email if generation or publishing fails.
+- Deploy the generator by pushing `main` to GitHub, then running `git pull --ff-only origin main`
+  in the scheduler checkout (`~/copilot26/repos/science-briefing-podcast/`). When dependencies
+  change, reinstall into that checkout's `.venv`. If Python lacks `ensurepip` but has a working
+  user-installed pip, create the environment with `python3 -m venv --without-pip .venv`, then run
+  `python3 -m pip --python .venv/bin/python install -e . requests`. Verify with
+  `.venv/bin/python -m scripts.evaluate_generation` and `bash -n scripts/run-scheduled-episode.sh`;
+  neither check generates or publishes a live episode.
 - The sibling `jfunk42.com` checkout is the static GitHub Pages site, not the media store.
   `--site-repository` requires a clean checkout, uploads the MP3 and PNG to R2 under `episodes/`
   and `artwork/`, then commits the quiz catalog, RSS feed, transcript page and archive, and
