@@ -125,7 +125,9 @@ SEO language.
 The script graph plans an outline from the top 20 RSS items, then uses two public Crossref
 searches to find journal abstracts about methods, limitations, replications, or alternative
 explanations. Search matches are leads, not evidence of disagreement. The final review
-checks the dialogue against the selected RSS excerpts and relevant abstracts. Only papers
+checks the dialogue against the selected RSS excerpts and relevant abstracts. It edits
+only turns that need correction, preserving supported material and checking the assembled
+word count rather than asking the model to rewrite the entire transcript. Only papers
 cited in the verified dialogue or takeaways appear alongside the RSS sources in the show
 notes. If the search is unavailable or finds no relevant papers, the episode uses RSS
 evidence and explains what it cannot establish.

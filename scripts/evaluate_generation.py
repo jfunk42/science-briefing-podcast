@@ -122,10 +122,10 @@ def replay(case: dict, fixture: dict) -> dict:
         elif schema == "DraftSegment":
             step, valid = f"beat-{len(data['previous_summaries']) + 1}", True
             payload = draft_beat(data["beat"])
-        elif schema == "GroundedScript":
+        elif schema == "GroundingEdits":
             step, valid = "grounding", True
             payload = {key: data[key] for key in ("host_takeaway", "counterpoint_takeaway")}
-            payload["turns"] = data["draft"]
+            payload["edits"] = []
             payload["research_source_urls"] = [paper["url"] for paper in data["research_papers"][:1]]
         else:
             raise RuntimeError(f"Unknown replay schema: {schema}.")

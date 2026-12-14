@@ -44,7 +44,8 @@ def test_replay_preserves_validation_retries_and_skips_quiz_after_script_failure
     }
 
 
-def test_script_graph_uses_selected_evidence_and_publishes_only_verified_dialogue(offline, monkeypatch):
+@pytest.mark.parametrize("invalid_citation", [False, True])
+def test_script_graph_uses_selected_evidence_and_publishes_only_verified_dialogue(offline, monkeypatch, invalid_citation):
     fixture = replay.load_fixture()
     outline = fixture["outline"]
     candidates = [*fixture["candidates"],
@@ -105,20 +106,28 @@ def test_script_graph_uses_selected_evidence_and_publishes_only_verified_dialogu
                 draft["turns"].reverse()
             return replay.generation_response(draft)
 
-        assert schema == "GroundedScript"
+        assert schema == "GroundingEdits"
         assert len(data["draft"]) == 9
-        assert data["draft"][0]["text"] == "Unsupported"
+        assert data["draft"][0] == {"turn_number": 1, "speaker": "HOST", "text": "Unsupported"}
         assert "cut repeated claims" in instructions
+        assert "original draft contains\n2600 spoken words" in instructions
         grounding_calls += 1
         paper_urls = [cited_paper["url"]]
         if grounding_calls == 1:
-            paper_urls = ["https://doi.org/10.9999/invented"]
+            edits = [{"turn_number": 2, "text": "Compressed."}]
+            if invalid_citation:
+                paper_urls = ["https://doi.org/10.9999/invented"]
         elif grounding_calls == 2:
-            data["draft"][3]["text"] = data["draft"][1]["text"]
+            if invalid_citation:
+                assert "Research citations must be exact URLs" in instructions
+            else:
+                assert "Applying those edits left 2301 spoken words" in instructions
+            edits = [{"turn_number": 4, "text": data["draft"][1]["text"]}]
         else:
-            data["draft"][0]["text"] = "[Music]\nCirculation [sound cue]"
+            assert "repeats a substantial sentence in turns 2 and 4" in instructions
+            edits = [{"turn_number": 1, "text": "[Music]\nCirculation [sound cue]"}]
         return replay.generation_response({
-            "turns": data["draft"],
+            "edits": edits,
             "host_takeaway": "Verified circulation.",
             "counterpoint_takeaway": data["counterpoint_takeaway"],
             "research_source_urls": paper_urls,
@@ -127,7 +136,7 @@ def test_script_graph_uses_selected_evidence_and_publishes_only_verified_dialogu
     monkeypatch.setattr(models.Models, "generate_content", generate)
     episode, transcript = cli.write_script("replay", candidates, fixture["trends"])
 
-    assert steps == ["EpisodeOutline"] * 2 + ["DraftSegment"] * 6 + ["GroundedScript"] * 3
+    assert steps == ["EpisodeOutline"] * 2 + ["DraftSegment"] * 6 + ["GroundingEdits"] * 3
     queries = [parse_qs(urlsplit(call.args[0]).query) for call in search.call_args_list]
     assert [query["query.bibliographic"][0] for query in queries] == outline["research_queries"]
     assert all(query["filter"] == ["type:journal-article,has-abstract:true"] for query in queries)
@@ -136,9 +145,26 @@ def test_script_graph_uses_selected_evidence_and_publishes_only_verified_dialogu
     assert "Unsupported" not in transcript and "[" not in transcript
     turns = cli.speaker_segments(transcript)
     assert [speaker for speaker, _ in turns] == ["HOST", "COUNTERPOINT"] * 4 + ["HOST"]
+    assert turns[1][1] == replay.draft_beat(outline["beats"][0])["turns"][1]["text"]
     assert sum(len(text.split()) for _, text in turns) == 2600
     assert usage.requests_by_model == {"gemini-3.5-flash": 11}
     assert (usage.prompt_tokens, usage.output_tokens, usage.cached_tokens, usage.total_tokens) == (1200, 800, 200, 2000)
+
+
+@pytest.mark.parametrize(("numbers", "message"), [([3], "unknown turn 3"), ([1, 1], "more than one edit for turn 1")])
+def test_grounding_rejects_invalid_edit_references(numbers, message):
+    draft = [
+        cli.DialogueTurn(speaker="HOST", text="The tank study measured circulation."),
+        cli.DialogueTurn(speaker="COUNTERPOINT", text="What does its sampling leave unclear?"),
+    ]
+    review = cli.GroundingEdits(
+        edits=[cli.GroundingEdit(turn_number=number, text="Replacement.") for number in numbers],
+        host_takeaway="The study measured circulation.",
+        counterpoint_takeaway="Sampling leaves open questions.",
+        research_source_urls=[],
+    )
+    with pytest.raises(ValueError, match=message):
+        review.apply_to(draft)
 
 
 def test_counterpoint_search_warns_and_retains_available_research(monkeypatch, capsys):
