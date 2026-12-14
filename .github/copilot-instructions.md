@@ -22,10 +22,12 @@
   `data/history.sqlite3`. Google Trends phrases are eligible only when they overlap the
   science shortlist. Successful generation and any requested publishing precede recording
   sources in history and appending to `data/topics.md`.
-- The script graph uses structured Gemini responses for the outline, beat drafts, and final
-  grounding review; the quiz, cover art, and speech still use Gemini's REST API directly.
-  Preserve the shortlisted source URLs in the metadata and `HOST:` and `COUNTERPOINT:` blocks
-  in the final transcript for separate voice synthesis. The FFmpeg assembly adds
+- The script graph queries Crossref for COUNTERPOINT after outlining, drafts with continuity
+  summaries, and reviews the dialogue and takeaways against selected RSS excerpts and journal
+  abstracts. Keep only cited papers in episode references; discovery history tracks selected RSS
+  items, not supplementary papers. Preserve distinct voices and repetition checks alongside
+  the `HOST:` and `COUNTERPOINT:` blocks. Quiz, cover art, and speech still use Gemini's REST API
+  directly. The FFmpeg assembly adds
   the opening disclaimer, closes with references, both takeaways, and a quiz invitation, and
   plays the full outro track. The quiz has three four-choice questions, each with a single
   correct answer that cites a selected source.

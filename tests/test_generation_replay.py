@@ -3,6 +3,7 @@ import socket
 import sys
 from functools import partial
 from unittest.mock import MagicMock, Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from google.genai import models
@@ -52,6 +53,13 @@ def test_script_graph_uses_selected_evidence_and_publishes_only_verified_dialogu
     monkeypatch.setenv("LANGSMITH_TRACING", "true")
     monkeypatch.setattr(cli, "active_gemini_usage", usage)
     monkeypatch.setattr("langchain_core.runnables.retry.Retrying", partial(Retrying, sleep=lambda _: None))
+    search = Mock(return_value=replay.crossref_response(fixture))
+    monkeypatch.setattr(cli, "fetch", search)
+    cited_paper = {
+        "title": "Mock tank circulation replication", "url": "https://doi.org/10.9999/mock-replication",
+        "description": "A synthetic replication found differences under changed sampling.",
+        "source": "Mock Methods Journal",
+    }
     steps = []
     beat_two_calls = 0
     grounding_calls = 0
@@ -73,7 +81,13 @@ def test_script_graph_uses_selected_evidence_and_publishes_only_verified_dialogu
                 })
             return replay.generation_response(outline)
         assert data["selected_rss"] == fixture["candidates"]
+        assert data["research_papers"][0] == cited_paper
+        assert len(data["research_papers"]) == 2
+        instructions = config.system_instruction.parts[0].text
+        assert "enthusiastic, curious science communicator" in instructions
+        assert "skeptical research analyst" in instructions
         if schema == "DraftSegment":
+            assert "Neither voice should simply echo the other" in instructions
             index = len(data["previous_summaries"])
             assert data["previous_summaries"] == [beat["title"] for beat in outline["beats"][:index]]
             draft = replay.draft_beat(data["beat"])
@@ -94,32 +108,76 @@ def test_script_graph_uses_selected_evidence_and_publishes_only_verified_dialogu
         assert schema == "GroundedScript"
         assert len(data["draft"]) == 9
         assert data["draft"][0]["text"] == "Unsupported"
+        assert "cut repeated claims" in instructions
         grounding_calls += 1
+        paper_urls = [cited_paper["url"]]
         if grounding_calls == 1:
-            return replay.generation_response({
-                "turns": data["draft"][:2],
-                "host_takeaway": data["host_takeaway"],
-                "counterpoint_takeaway": data["counterpoint_takeaway"],
-            })
-        data["draft"][0]["text"] = "[Music]\nCirculation [sound cue]"
+            paper_urls = ["https://doi.org/10.9999/invented"]
+        elif grounding_calls == 2:
+            data["draft"][3]["text"] = data["draft"][1]["text"]
+        else:
+            data["draft"][0]["text"] = "[Music]\nCirculation [sound cue]"
         return replay.generation_response({
             "turns": data["draft"],
             "host_takeaway": "Verified circulation.",
             "counterpoint_takeaway": data["counterpoint_takeaway"],
+            "research_source_urls": paper_urls,
         })
 
     monkeypatch.setattr(models.Models, "generate_content", generate)
     episode, transcript = cli.write_script("replay", candidates, fixture["trends"])
 
-    assert steps == ["EpisodeOutline"] * 2 + ["DraftSegment"] * 6 + ["GroundedScript"] * 2
-    assert episode == {**{key: value for key, value in outline.items() if key != "beats"},
-                       "sources": fixture["candidates"], "host_takeaway": "Verified circulation."}
+    assert steps == ["EpisodeOutline"] * 2 + ["DraftSegment"] * 6 + ["GroundedScript"] * 3
+    queries = [parse_qs(urlsplit(call.args[0]).query) for call in search.call_args_list]
+    assert [query["query.bibliographic"][0] for query in queries] == outline["research_queries"]
+    assert all(query["filter"] == ["type:journal-article,has-abstract:true"] for query in queries)
+    assert episode == {**{key: value for key, value in outline.items() if key not in {"beats", "research_queries"}},
+                       "sources": [*fixture["candidates"], cited_paper], "host_takeaway": "Verified circulation."}
     assert "Unsupported" not in transcript and "[" not in transcript
     turns = cli.speaker_segments(transcript)
     assert [speaker for speaker, _ in turns] == ["HOST", "COUNTERPOINT"] * 4 + ["HOST"]
     assert sum(len(text.split()) for _, text in turns) == 2600
-    assert usage.requests_by_model == {"gemini-3.5-flash": 10}
-    assert (usage.prompt_tokens, usage.output_tokens, usage.cached_tokens, usage.total_tokens) == (1080, 720, 180, 1800)
+    assert usage.requests_by_model == {"gemini-3.5-flash": 11}
+    assert (usage.prompt_tokens, usage.output_tokens, usage.cached_tokens, usage.total_tokens) == (1200, 800, 200, 2000)
+
+
+def test_counterpoint_search_warns_and_retains_available_research(monkeypatch, capsys):
+    fixture = replay.load_fixture()
+    fetch = Mock(side_effect=[TimeoutError(), replay.crossref_response(fixture)])
+    monkeypatch.setattr(cli, "fetch", fetch)
+
+    papers = cli.search_counterpoint_papers(fixture["outline"]["research_queries"])
+
+    assert len(papers) == 2
+    assert "counterpoint literature search unavailable" in capsys.readouterr().err
+
+
+def test_dialogue_allows_short_callback_but_rejects_repeated_explanation():
+    explanation = "A tank can tell us how water moved in the model but cannot establish how an entire lake behaves."
+    host = cli.DialogueTurn(speaker="HOST", text=explanation)
+    brief = cli.DialogueTurn(speaker="COUNTERPOINT", text="How an entire lake behaves? What could we measure next?")
+    cli.check_dialogue_repetition([host, brief])
+
+    repeated = cli.DialogueTurn(speaker="COUNTERPOINT", text=explanation.upper().replace(".", "!"))
+    with pytest.raises(ValueError, match="repeats a substantial sentence"):
+        cli.check_dialogue_repetition([host, repeated])
+
+
+def test_dialogue_rejects_repeated_counterpoint_catchphrase():
+    turns = [
+        cli.DialogueTurn(speaker="COUNTERPOINT", text="Let’s test that assumption. Were the tanks identical?"),
+        cli.DialogueTurn(speaker="COUNTERPOINT", text="Let's test that assumption. Could the timing matter?"),
+    ]
+    with pytest.raises(ValueError, match="repeats a COUNTERPOINT catchphrase"):
+        cli.check_dialogue_repetition(turns)
+
+
+def test_script_can_complete_without_a_research_match(offline):
+    fixture = replay.load_fixture()
+    fixture["research_results"] = []
+    report = replay.replay(fixture["variants"]["candidate"]["valid-pair"], fixture)
+    assert report["script"]["outcome"] == "accepted"
+    assert report["quiz"]["outcome"] == "accepted"
 
 
 @pytest.mark.parametrize(("changes", "message"), [

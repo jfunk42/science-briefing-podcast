@@ -122,21 +122,25 @@ phrase is used in the episode description only when it has specific lexical over
 source-backed science shortlist; unrelated trends are discarded rather than used as misleading
 SEO language.
 
-The script graph plans an outline from the top 20 RSS items, drafts each beat with summaries
-of earlier beats for continuity, and reviews the assembled dialogue against the selected RSS
-titles and descriptions. It returns about 2,600 spoken words only if the final output passes
-length and speaker validation. Each model call gets up to three attempts.
+The script graph plans an outline from the top 20 RSS items, then uses two public Crossref
+searches to find journal abstracts about methods, limitations, replications, or alternative
+explanations. Search matches are leads, not evidence of disagreement. The final review
+checks the dialogue against the selected RSS excerpts and relevant abstracts. Only papers
+cited in the verified dialogue or takeaways appear alongside the RSS sources in the show
+notes. If the search is unavailable or finds no relevant papers, the episode uses RSS
+evidence and explains what it cannot establish.
 
-Every new transcript alternates labelled `HOST:` and `COUNTERPOINT:` blocks. The counterpoint
-voice must use the selected sources to test the host's conclusion, cover limitations or credible
-alternate interpretations, and avoid false balance. Rendering keeps each labelled turn separate
-and synthesizes it with its assigned voice. During the buffered closing music, the episode gives
-references, each voice restates its strongest argument, and listeners are invited to the
-corresponding quiz at `https://jfunk42.com/podcast-quizzes/`.
+The curious, enthusiastic HOST explains science through plain language, analogies, and
+everyday examples. The skeptical COUNTERPOINT asks hard questions, corrects real mistakes,
+and explains deeper math when it clarifies the evidence. Beat summaries track what's already
+been covered so each segment adds something new. The final review cuts redundant recaps
+and paraphrases, and a validation check rejects repeated long sentences, excessive repeated
+passages, and repeated signature lines. The final dialogue still targets about 2,600 spoken
+words with alternating speaker labels. The short closing takeaways and quiz invitation remain.
 
 ## Generation evaluation
 
-From the repository root, replay the bundled synthetic Gemini responses without making network
+From the repository root, replay the bundled synthetic Gemini and Crossref responses without making network
 requests or running the scheduler:
 
 ```bash

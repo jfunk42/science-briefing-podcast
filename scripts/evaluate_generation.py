@@ -21,8 +21,8 @@ from tenacity import Retrying
 
 from science_briefing_podcast import cli
 
-FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/generation_replay_v2.json"
-EVALUATOR_VERSION = 2
+FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/generation_replay_v3.json"
+EVALUATOR_VERSION = 3
 VARIANTS = ("baseline", "candidate")
 
 
@@ -47,18 +47,21 @@ def quiz_responses(fixture: dict) -> dict[str, dict]:
 
 
 def draft_beat(beat: dict) -> dict:
-    def sample(sentence: str, words: int) -> str:
-        vocab = sentence.split()
-        return " ".join(vocab[index % len(vocab)] for index in range(words))
+    def sample(speaker: str, words: int) -> str:
+        return " ".join(f"{speaker}{beat['title'].split()[0]}{index}" for index in range(words))
 
     words = beat["target_words"] // 2
     return {
         "turns": [
-            {"speaker": "HOST", "text": sample("The mock tank showed circulation.", words)},
-            {"speaker": "COUNTERPOINT", "text": sample("The excerpts describe sampling limits.", beat["target_words"] - words)},
+            {"speaker": "HOST", "text": sample("host", words)},
+            {"speaker": "COUNTERPOINT", "text": sample("counterpoint", beat["target_words"] - words)},
         ],
         "summary": beat["title"],
     }
+
+
+def crossref_response(fixture: dict) -> bytes:
+    return json.dumps({"message": {"items": fixture["research_results"]}}).encode()
 
 
 def generation_response(payload: dict, *, with_tokens: bool = True) -> types.GenerateContentResponse:
@@ -123,6 +126,7 @@ def replay(case: dict, fixture: dict) -> dict:
             step, valid = "grounding", True
             payload = {key: data[key] for key in ("host_takeaway", "counterpoint_takeaway")}
             payload["turns"] = data["draft"]
+            payload["research_source_urls"] = [paper["url"] for paper in data["research_papers"][:1]]
         else:
             raise RuntimeError(f"Unknown replay schema: {schema}.")
         response = generation_response(payload, with_tokens=valid)
@@ -159,6 +163,7 @@ def replay(case: dict, fixture: dict) -> dict:
 
     started = perf_counter()
     with (
+        patch.object(cli, "fetch", return_value=crossref_response(fixture)),
         patch.object(models.Models, "generate_content", structured_exchange),
         patch("langchain_core.runnables.retry.Retrying", partial(Retrying, sleep=lambda _: None)),
     ):
@@ -175,9 +180,11 @@ def replay(case: dict, fixture: dict) -> dict:
         return stages
 
     topic, transcript = episode
-    shortlisted = {candidate["url"] for candidate in fixture["candidates"][:20]}
+    approved = {candidate["url"] for candidate in fixture["candidates"][:20]} | {
+        f"https://doi.org/{item['DOI']}" for item in fixture["research_results"]
+    }
     checks.update({
-        "citations_approved": all(source["url"] in shortlisted for source in topic["sources"]),
+        "citations_approved": all(source["url"] in approved for source in topic["sources"]),
         "both_voices": {voice for voice, _ in cli.speaker_segments(transcript)}
         == {cli.HOST_SPEAKER, cli.COUNTERPOINT_SPEAKER},
         "approved_trends": set(topic["trend_terms"]).issubset(fixture["trends"]),

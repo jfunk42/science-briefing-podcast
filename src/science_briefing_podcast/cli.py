@@ -54,6 +54,23 @@ GOOGLE_TRENDS_RSS = "https://trends.google.com/trending/rss?geo=US"
 WORDS_FOR_TWENTY_MINUTES = 2_600
 MINIMUM_SOURCES = 2
 SCRIPT_MODEL = "gemini-3.5-flash"
+CROSSREF_WORKS_URL = "https://api.crossref.org/works"
+COUNTERPOINT_SEARCH_LIMIT = 8
+COUNTERPOINT_LINES = (
+    "That's not quite right",
+    "You're leaving out something important",
+    "Let's test that assumption",
+    "Here's where the mathematics gets interesting",
+)
+VOICE_PROFILES = f"""HOST: An enthusiastic, curious science communicator. Explain concepts in
+plain language, use fresh analogies and connect the science to everyday life. Explain where
+an analogy breaks down when that matters.
+COUNTERPOINT: A skeptical research analyst. Challenge specific assumptions, correct actual
+inaccuracies, and ask hard questions. Go deeper into the mathematics when it helps explain
+the evidence; say equations or relationships in words and explain what they mean. Never
+invent numbers or dispute sound evidence for the sake of arguing. Occasionally, when earned,
+use a line like one of these: {"; ".join(COUNTERPOINT_LINES)}. Vary how you open a turn;
+don't repeat a catchphrase or force one into every beat."""
 QUIZ_QUESTION_COUNT = 3
 CHUNK_CROSSFADE_SECONDS = 0.2
 TTS_MAXIMUM_CHARACTERS = 3_000
@@ -293,6 +310,48 @@ def relevant_trend_terms(candidates: list[dict[str, str]], trends: list[str]) ->
     return relevant[:5]
 
 
+def search_counterpoint_papers(queries: list[str]) -> list[dict[str, str]]:
+    results: dict[str, dict[str, str]] = {}
+    for query in queries:
+        params = urllib.parse.urlencode({
+            "query.bibliographic": query,
+            "filter": "type:journal-article,has-abstract:true",
+            "select": "DOI,title,abstract,container-title",
+            "rows": COUNTERPOINT_SEARCH_LIMIT // len(queries),
+        })
+        try:
+            response = json.loads(fetch(f"{CROSSREF_WORKS_URL}?{params}", timeout=10))
+        except (RuntimeError, OSError, ValueError) as error:
+            print(f"Warning: counterpoint literature search unavailable ({type(error).__name__}).", file=sys.stderr)
+            continue
+        message = response.get("message") if isinstance(response, dict) else None
+        items = message.get("items") if isinstance(message, dict) else None
+        if not isinstance(items, list):
+            print("Warning: counterpoint literature search returned an invalid results list.", file=sys.stderr)
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            doi, titles, abstract = item.get("DOI"), item.get("title"), item.get("abstract")
+            if not isinstance(doi, str) or not re.fullmatch(r"10\.\d{4,9}/\S+", doi):
+                continue
+            if not isinstance(titles, list) or not titles or not isinstance(titles[0], str) or not titles[0].strip():
+                continue
+            if not isinstance(abstract, str):
+                continue
+            description = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", abstract)).split())
+            if not description:
+                continue
+            url = f"https://doi.org/{urllib.parse.quote(doi, safe='/')}"
+            journals = item.get("container-title")
+            journal = journals[0] if isinstance(journals, list) and journals else None
+            results.setdefault(doi.casefold(), {
+                "url": url, "title": titles[0].strip(), "description": description,
+                "source": journal if isinstance(journal, str) and journal.strip() else "Crossref",
+            })
+    return list(results.values())
+
+
 def episode_stamp(now: dt.datetime | None = None) -> str:
     return (now or dt.datetime.now()).strftime("%Y-%m-%d-%H")
 
@@ -457,6 +516,7 @@ class EpisodeOutline(BaseModel):
     host_takeaway: NonBlank
     counterpoint_takeaway: NonBlank
     beats: list[StoryBeat] = Field(min_length=4, max_length=6)
+    research_queries: list[NonBlank] = Field(min_length=2, max_length=2)
 
     @model_validator(mode="after")
     def check_outline(self) -> EpisodeOutline:
@@ -464,6 +524,10 @@ class EpisodeOutline(BaseModel):
             raise ValueError("Outline sources must be distinct.")
         if self.trend_terms and not any(term in self.description for term in self.trend_terms):
             raise ValueError("Description must include an exact selected trend phrase.")
+        if len({query.casefold() for query in self.research_queries}) != 2:
+            raise ValueError("Counterpoint research queries must be distinct.")
+        if any(len(query) > 180 for query in self.research_queries):
+            raise ValueError("Counterpoint research queries must be brief topic searches.")
         low, high = word_bounds(WORDS_FOR_TWENTY_MINUTES)
         if not low <= sum(beat.target_words for beat in self.beats) <= high:
             raise ValueError(f"Outline beat targets must total {low}–{high} words.")
@@ -505,6 +569,32 @@ class DraftSegment(SegmentScript):
 class GroundedScript(SegmentScript):
     host_takeaway: SpokenText
     counterpoint_takeaway: SpokenText
+    research_source_urls: list[str] = Field(max_length=3)
+
+
+def check_dialogue_repetition(turns: list[DialogueTurn]) -> None:
+    seen_sentences: set[tuple[str, ...]] = set()
+    seen_passages: set[tuple[str, ...]] = set()
+    total = repeated = 0
+    for turn in turns:
+        words = tuple(re.findall(r"\w+", turn.text.casefold()))
+        for sentence in re.split(r"(?<=[.!?])\s+", turn.text.casefold()):
+            normalized = tuple(re.findall(r"\w+", sentence))
+            if len(normalized) >= 12:
+                if normalized in seen_sentences:
+                    raise ValueError("Verified dialogue repeats a substantial sentence.")
+                seen_sentences.add(normalized)
+        for index in range(len(words) - 9):
+            passage = words[index:index + 10]
+            repeated += passage in seen_passages
+            total += 1
+            seen_passages.add(passage)
+    if total and repeated / total > 0.05:
+        raise ValueError("Verified dialogue repeats too many spoken passages.")
+    counterpoint = "\n".join(turn.text.casefold().replace("’", "'") for turn in turns
+                             if turn.speaker == COUNTERPOINT_SPEAKER)
+    if any(counterpoint.count(line.casefold()) > 1 for line in COUNTERPOINT_LINES):
+        raise ValueError("Verified dialogue repeats a COUNTERPOINT catchphrase.")
 
 
 class ScriptInputs(TypedDict):
@@ -514,6 +604,8 @@ class ScriptInputs(TypedDict):
 
 class ScriptState(ScriptInputs, total=False):
     outline: EpisodeOutline
+    research_papers: list[dict[str, str]]
+    cited_papers: list[dict[str, str]]
     draft_turns: list[DialogueTurn]
     verified_turns: list[DialogueTurn]
 
@@ -563,8 +655,12 @@ def build_script_graph(api_key: str, *, model: str = SCRIPT_MODEL):
             EpisodeOutline, "outline", f"""Plan a two-voice episode of {PODCAST_NAME}
 around one recent scientific theme. Select 2–4 thematically connected RSS items by exact URL;
 contrast or corroborate them without inventing facts. Plan 4–6 distinct, balanced beats whose target_words
-sum to {WORDS_FOR_TWENTY_MINUTES}. Give the HOST an evidence-focused angle and the COUNTERPOINT a
-methodological critique or supported alternate interpretation, without false balance. Provide
+sum to {WORDS_FOR_TWENTY_MINUTES}. Each beat must advance the story with a different question,
+finding, analogy, or limitation; don't schedule repeated explanations or takeaways. Write two
+short scholarly search queries using only public subject terms from the selected items. Anchor
+both to the precise topic: one for study design or limitations, the other for replication,
+reviews, or credible alternate explanations. Give the HOST an evidence-focused angle and the
+COUNTERPOINT a methodological question or supported alternate interpretation. Provide
 plain-language concepts, specialist glossary definitions and two source-supported takeaways.
 Write an accurate single-sentence description. If allowed trends are available, select 1–3
 relevant phrases exactly as given and include at least one verbatim in the description.""",
@@ -578,6 +674,9 @@ relevant phrases exactly as given and include at least one verbatim in the descr
             {"url": url, "title": shortlist[url]["title"], "description": shortlist[url].get("description", "")}
             for url in state["outline"].sources
         ]
+
+    def research_counterpoints(state: ScriptState) -> ScriptState:
+        return {"research_papers": search_counterpoint_papers(state["outline"].research_queries)}
 
     def write_segments(state: ScriptState) -> ScriptState:
         outline = state["outline"]
@@ -601,13 +700,21 @@ relevant phrases exactly as given and include at least one verbatim in the descr
             segment = generate(
                 DraftSegment, f"beat-{index}", f"""Write beat {index} of {len(outline.beats)}
 for the episode. Aim for {target} spoken words ({low}–{high}), excluding the summary. Start
-with {first_speaker} and alternate voices. Use prior summaries for continuity without repeating
-them. The HOST explains the evidence and the COUNTERPOINT tests assumptions and limitations
-without false balance. Use only the selected RSS evidence, with no outside facts, numbers, or
-citations. Use spoken narration only: no speaker labels inside text, brackets, or production
-cues. Provide a brief summary for the next beat.""",
+with {first_speaker} and alternate voices. Use prior summaries as a record of what has
+already been explained. Advance the discussion rather than restating or paraphrasing it.
+Neither voice should simply echo the other; move from explanation to a distinct question,
+test, implication, or example. Do not pad to meet length. Use only selected RSS excerpts and
+directly relevant research abstracts as evidence. Search matches are leads, not proof of
+disagreement: skip unrelated papers, distinguish genuine disagreement from caveats, and say
+if no credible objection turned up when applicable. Paraphrase and attribute outside studies
+instead of reading abstract text or URLs aloud. Use spoken narration only: no speaker labels
+inside text, brackets, or production cues. In the summary, list claims, analogies and
+critiques already covered so later beats won't repeat them.
+
+{VOICE_PROFILES}""",
                 {"title": outline.title, "beat": beat.model_dump(),
-                 "previous_summaries": summaries, "selected_rss": evidence}, validate,
+                 "previous_summaries": summaries, "selected_rss": evidence,
+                 "research_papers": state["research_papers"]}, validate,
             )
             turns.extend(segment.turns)
             summaries.append(segment.summary)
@@ -618,26 +725,41 @@ cues. Provide a brief summary for the next beat.""",
     def verify_grounding(state: ScriptState) -> ScriptState:
         outline = state["outline"]
         low, high = word_bounds(WORDS_FOR_TWENTY_MINUTES)
+        papers = {paper["url"]: paper for paper in state["research_papers"]}
 
         def validate(script: GroundedScript) -> GroundedScript:
             if script.turns[0].speaker != HOST_SPEAKER:
                 raise ValueError("Verified dialogue must start with HOST.")
             if not low <= script.word_count() <= high:
                 raise ValueError(f"Verified dialogue must contain {low}–{high} spoken words.")
+            if len(set(script.research_source_urls)) != len(script.research_source_urls):
+                raise ValueError("Research citations must be distinct.")
+            if not set(script.research_source_urls) <= papers.keys():
+                raise ValueError("Research citations must be exact URLs from the literature search.")
+            check_dialogue_repetition(script.turns)
             return script
 
         grounded = generate(
             GroundedScript, "grounding", f"""Fact-check the entire draft and
-both spoken takeaways strictly against the selected RSS titles and descriptions. They are the
-only evidence; URLs identify sources, not additional evidence. Remove or rewrite every factual
-claim, statistic, or citation the excerpts do not directly support. Preserve qualifications
-and distinguish what the excerpts say from what they leave unanswered. Do not add outside facts
-to meet length. Where useful, substitute grounded discussion of the evidence or open questions,
-not repetition. Return the full revised dialogue, starting with HOST and alternating speakers,
-and both revised takeaways. Keep the dialogue within {low}–{high} spoken words and remove all
-stage directions, inline brackets, and production cues.""",
+both spoken takeaways against the selected RSS titles and descriptions and the provided
+research abstracts. Those excerpts are the only evidence. Remove or rewrite unsupported
+claims, numbers, mathematics presented as findings, and citations. Clearly attribute each
+retained research finding in spoken language, paraphrase it, and list the exact DOI URLs of
+only the cited papers in research_source_urls (at most three; empty if none). Never force a
+rebuttal or present an unrelated study as contradictory. If the search is empty, distinguish
+limited evidence from proof that nobody disagrees.
+
+Edit for a single forward-moving conversation: cut repeated claims, analogies, explanations,
+catchphrases and rephrased recaps. Keep necessary brief callbacks only when they add something
+new. Save the explicit recap for the two short, distinct takeaways. Do not add outside facts
+or repeat material to meet length; use new grounded angles or specific open questions.
+Keep the voices distinct. Return the full revised dialogue within {low}–{high} spoken words,
+starting with HOST and alternating speakers, and remove all production cues.
+
+{VOICE_PROFILES}""",
             {"draft": [turn.model_dump() for turn in state["draft_turns"]],
              "selected_rss": selected_evidence(state),
+             "research_papers": state["research_papers"],
              "host_takeaway": outline.host_takeaway,
              "counterpoint_takeaway": outline.counterpoint_takeaway}, validate,
         )
@@ -646,15 +768,18 @@ stage directions, inline brackets, and production cues.""",
                 "host_takeaway": grounded.host_takeaway,
                 "counterpoint_takeaway": grounded.counterpoint_takeaway,
             }),
+            "cited_papers": [papers[url] for url in grounded.research_source_urls],
             "verified_turns": grounded.turns,
         }
 
     graph = StateGraph(ScriptState, input_schema=ScriptInputs)
     graph.add_node("plan_outline", plan_outline)
+    graph.add_node("research_counterpoints", research_counterpoints)
     graph.add_node("write_segments", write_segments)
     graph.add_node("verify_grounding", verify_grounding)
     graph.add_edge(START, "plan_outline")
-    graph.add_edge("plan_outline", "write_segments")
+    graph.add_edge("plan_outline", "research_counterpoints")
+    graph.add_edge("research_counterpoints", "write_segments")
     graph.add_edge("write_segments", "verify_grounding")
     graph.add_edge("verify_grounding", END)
     return graph.compile()
@@ -670,8 +795,11 @@ def write_script(
         )
     outline = state["outline"]
     shortlist = {source["url"]: source for source in candidates[:20]}
-    episode: dict[str, object] = outline.model_dump(exclude={"beats", "sources"})
-    episode["sources"] = [shortlist[url] for url in outline.sources]
+    episode: dict[str, object] = outline.model_dump(exclude={"beats", "sources", "research_queries"})
+    sources = {url: shortlist[url] for url in outline.sources}
+    for paper in state["cited_papers"]:
+        sources.setdefault(paper["url"], paper)
+    episode["sources"] = list(sources.values())
     transcript = "\n".join(f"{turn.speaker}: {turn.text}" for turn in state["verified_turns"])
     return episode, transcript
 
@@ -1904,8 +2032,10 @@ def main() -> None:
                 mp3,
                 cover_art,
             )
+    shortlisted_urls = {candidate["url"] for candidate in candidates[:20]}
     for source in topic["sources"]:
-        history.execute("INSERT INTO topics VALUES (?, ?, ?)", (source["url"], source["title"], stamp))
+        if source["url"] in shortlisted_urls:
+            history.execute("INSERT INTO topics VALUES (?, ?, ?)", (source["url"], source["title"], stamp))
     history.commit()
     append_topic_log(topic, stamp, args.data_dir / "topics.md")
     if args.email_to:
